@@ -1,4 +1,4 @@
-name: Build AirPlay Stage 1
+name: Build AirPlay Stage 2
 
 on:
   push:
@@ -22,12 +22,42 @@ jobs:
           update: false
           install: >-
             git
+            make
+            diffutils
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-nasm
             mingw-w64-x86_64-openssl
             mingw-w64-x86_64-libplist
+
+      - name: Cache de FFmpeg minimalista
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg_install
+          key: ffmpeg-min-n7.1.1-mingw64-v1
+
+      - name: Compilar FFmpeg minimalista (solo H.264 + AAC-ELD + ALAC)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          rm -rf ffmpeg_src ffmpeg_install
+          git clone --branch n7.1.1 --depth 1 https://github.com/FFmpeg/FFmpeg.git ffmpeg_src
+          cd ffmpeg_src
+          ./configure \
+            --prefix="$PWD/../ffmpeg_install" \
+            --disable-shared --enable-static \
+            --disable-programs --disable-doc --disable-debug \
+            --disable-everything \
+            --disable-avdevice --disable-avformat --disable-avfilter --disable-network \
+            --disable-autodetect \
+            --enable-avcodec --enable-avutil --enable-swscale --enable-swresample \
+            --enable-decoder=h264,aac,alac,pcm_s16le,pcm_s16be \
+            --enable-parser=h264 \
+            --target-os=mingw32 --arch=x86_64
+          make -j$(nproc)
+          make install
 
       - name: Clonar nucleo de UxPlay (v1.69)
         run: |
@@ -37,23 +67,22 @@ jobs:
       - name: Conectar dnssd.c al mDNS interno (sin Bonjour)
         run: |
           if grep -q 'LoadLibrary' uxplay/lib/dnssd.c; then
-            echo "Redirigiendo LoadLibrary(dnssd.dll) al propio ejecutable..."
             sed -i 's/LoadLibraryA\s*("dnssd\.dll")/GetModuleHandleA(NULL)/g; s/LoadLibrary\s*("dnssd\.dll")/GetModuleHandleA(NULL)/g; s/LoadLibrary\s*(TEXT("dnssd\.dll"))/GetModuleHandleA(NULL)/g' uxplay/lib/dnssd.c
             sed -i 's/FreeLibrary\s*(/(void)(/g' uxplay/lib/dnssd.c
           fi
 
-      - name: Compilar AirPlayStage1.exe
+      - name: Compilar AirPlayStage2.exe
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
 
-      - name: Verificar que no requiera DLLs externas
+      - name: Verificar tamano y DLLs requeridas
         run: |
-          ls -lh build/AirPlayStage1.exe
-          objdump -p build/AirPlayStage1.exe | grep "DLL Name:" || true
+          ls -lh build/AirPlayStage2.exe
+          objdump -p build/AirPlayStage2.exe | grep "DLL Name:" || true
 
-      - name: Publicar AirPlayStage1.exe para descargar
+      - name: Publicar AirPlayStage2.exe para descargar
         uses: actions/upload-artifact@v4
         with:
-          name: AirPlayStage1-Windows
-          path: build/AirPlayStage1.exe
+          name: AirPlayStage2-Windows
+          path: build/AirPlayStage2.exe
