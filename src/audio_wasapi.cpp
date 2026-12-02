@@ -28,7 +28,6 @@ extern "C" {
 #endif
 
 #define AUDIO_RING_CAP (256 * 1024)
-#define AUDIO_MAX_LATENCY_BYTES (24 * 1024) /* ~135ms @ 44100Hz 16-bit stereo */
 
 struct AudioState {
     CRITICAL_SECTION dec_lock;
@@ -48,6 +47,7 @@ struct AudioState {
     size_t r_head;
     size_t r_tail;
     size_t r_used;
+    volatile LONG max_latency_bytes;
 
     volatile LONG running;
     HANDLE play_thread;
@@ -66,8 +66,12 @@ static void ring_push(const uint8_t *pcm, size_t bytes) {
     if (!pcm || bytes == 0) return;
     EnterCriticalSection(&g_a.ring_lock);
 
-    if (g_a.r_used + bytes > AUDIO_MAX_LATENCY_BYTES) {
-        size_t drop = (g_a.r_used + bytes) - AUDIO_MAX_LATENCY_BYTES;
+    size_t max_lat = (size_t)g_a.max_latency_bytes;
+    if (max_lat < 4096) max_lat = 4096;
+    if (max_lat > AUDIO_RING_CAP - 4096) max_lat = AUDIO_RING_CAP - 4096;
+
+    if (g_a.r_used + bytes > max_lat) {
+        size_t drop = (g_a.r_used + bytes) - max_lat;
         drop = (drop + 3) & ~(size_t)3;
         if (drop >= g_a.r_used) {
             ring_clear_locked();
@@ -196,7 +200,7 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     IAudioClient *client = NULL;
     IAudioRenderClient *render = NULL;
     WAVEFORMATEX wfx;
-    REFERENCE_TIME hns_buf = 600000; /* 60 ms */
+    REFERENCE_TIME hns_buf = 500000; /* 50 ms */
     UINT32 buf_frames = 0;
 
     hr = CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void **)&enumerator);
@@ -265,13 +269,22 @@ cleanup:
     return 0;
 }
 
-extern "C" int audio_init(void) {
+extern "C" void audio_set_max_latency_ms(int ms) {
+    if (ms < 25) ms = 25;
+    if (ms > 250) ms = 250;
+    LONG bytes = (LONG)((ms * 44100LL * 4LL) / 1000LL);
+    bytes = (bytes + 3) & ~3L;
+    InterlockedExchange(&g_a.max_latency_bytes, bytes);
+}
+
+extern "C" int audio_init(int max_latency_ms) {
     memset(&g_a, 0, sizeof(g_a));
     InitializeCriticalSection(&g_a.dec_lock);
     InitializeCriticalSection(&g_a.ring_lock);
     g_a.locks_ready = 1;
     g_a.gain = 1.0f;
     g_a.running = 1;
+    audio_set_max_latency_ms(max_latency_ms);
 
     g_a.av_frame = av_frame_alloc();
     g_a.av_pkt = av_packet_alloc();

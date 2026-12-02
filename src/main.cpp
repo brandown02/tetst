@@ -18,14 +18,133 @@ extern "C" {
 #include "logger.h"
 }
 
+#include "config.h"
 #include "video_d3d11.h"
 #include "audio_wasapi.h"
 
 static volatile LONG g_keep_running = 1;
 static unsigned long g_video_frames = 0;
 static unsigned long g_audio_packets = 0;
+static raop_t *g_raop = NULL;
+static AirPlayConfig g_cfg;
+static char g_cfg_path[MAX_PATH] = {0};
 
-/* Enlazador seguro para cualquier callback opcional (void, bool o cualquier retorno) */
+static void enable_per_monitor_dpi(void) {
+    typedef BOOL (WINAPI *SetDpiCtxFn)(HANDLE);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        SetDpiCtxFn fn = (SetDpiCtxFn)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (fn) {
+            fn((HANDLE)(intptr_t)-4); /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+            return;
+        }
+    }
+    SetProcessDPIAware();
+}
+
+static void apply_raop_plist(raop_t *raop, const AirPlayConfig *cfg) {
+    if (!raop || !cfg) return;
+    int w = 2560, h = 1440, fps = 60;
+    config_resolve_video(cfg, &w, &h, &fps);
+    raop_set_plist(raop, "width", w);
+    raop_set_plist(raop, "height", h);
+    raop_set_plist(raop, "refreshRate", fps);
+    raop_set_plist(raop, "maxFPS", fps);
+}
+
+static void on_ui_config_changed(const AirPlayConfig *new_cfg) {
+    if (!new_cfg) return;
+    g_cfg = *new_cfg;
+    config_save(g_cfg_path, &g_cfg);
+    video_apply_config(&g_cfg);
+    audio_set_max_latency_ms(g_cfg.audio_buffer_ms);
+    apply_raop_plist(g_raop, &g_cfg);
+
+    int w = 0, h = 0, fps = 0;
+    config_resolve_video(&g_cfg, &w, &h, &fps);
+    printf("[CONFIG] Actualizado: preset=%s (%dx%d @ %dfps) | vsync=%d | lock_aspect=%d | audio=%dms\n",
+           g_cfg.preset, w, h, fps, g_cfg.vsync, g_cfg.lock_aspect, g_cfg.audio_buffer_ms);
+    fflush(stdout);
+}
+
+/* Parseo de metadatos DMAP/DAAP enviados por AirPlay (minm=titulo, asar=artista, asal=album) */
+static void parse_dmap_tags(const uint8_t *buf, int len, char *title, size_t tcap, char *artist, size_t acap, char *album, size_t alcap) {
+    int pos = 0;
+    while (pos + 8 <= len) {
+        const char *tag = (const char *)(buf + pos);
+        uint32_t vlen = ((uint32_t)buf[pos + 4] << 24) |
+                        ((uint32_t)buf[pos + 5] << 16) |
+                        ((uint32_t)buf[pos + 6] << 8)  |
+                        ((uint32_t)buf[pos + 7]);
+        pos += 8;
+        if (vlen > (uint32_t)(len - pos)) break;
+
+        if (memcmp(tag, "mlit", 4) == 0) {
+            parse_dmap_tags(buf + pos, (int)vlen, title, tcap, artist, acap, album, alcap);
+        } else if (memcmp(tag, "minm", 4) == 0 && vlen > 0) {
+            size_t n = (vlen < tcap - 1) ? vlen : (tcap - 1);
+            memcpy(title, buf + pos, n);
+            title[n] = '\0';
+        } else if (memcmp(tag, "asar", 4) == 0 && vlen > 0) {
+            size_t n = (vlen < acap - 1) ? vlen : (acap - 1);
+            memcpy(artist, buf + pos, n);
+            artist[n] = '\0';
+        } else if (memcmp(tag, "asal", 4) == 0 && vlen > 0) {
+            size_t n = (vlen < alcap - 1) ? vlen : (alcap - 1);
+            memcpy(album, buf + pos, n);
+            album[n] = '\0';
+        }
+        pos += (int)vlen;
+    }
+}
+
+static void on_audio_metadata(void *cls, const void *buffer, int buflen) {
+    (void)cls;
+    if (!buffer || buflen <= 0) return;
+    char title[256] = {0};
+    char artist[256] = {0};
+    char album[256] = {0};
+    parse_dmap_tags((const uint8_t *)buffer, buflen, title, sizeof(title), artist, sizeof(artist), album, sizeof(album));
+    if (title[0] || artist[0] || album[0]) {
+        printf("[MUSICA] %s - %s (%s)\n", artist[0] ? artist : "?", title[0] ? title : "?", album);
+        fflush(stdout);
+        video_on_music_metadata(title, artist, album);
+    }
+}
+
+static void on_audio_coverart(void *cls, const void *buffer, int buflen) {
+    (void)cls;
+    if (buffer && buflen > 0) {
+        video_on_music_coverart((const uint8_t *)buffer, buflen);
+    } else {
+        video_on_music_coverart(NULL, 0);
+    }
+}
+
+static void on_audio_progress_ptr(void *cls, uint32_t *start, uint32_t *curr, uint32_t *end) {
+    (void)cls;
+    if (start && curr && end) {
+        video_on_music_progress(*start, *curr, *end);
+    }
+}
+
+static void on_audio_progress_val(void *cls, uint32_t start, uint32_t curr, uint32_t end) {
+    (void)cls;
+    video_on_music_progress(start, curr, end);
+}
+
+template <typename T>
+static auto bind_audio_progress(T &o, int) -> decltype(o.audio_set_progress = &on_audio_progress_ptr, void()) {
+    o.audio_set_progress = &on_audio_progress_ptr;
+}
+
+template <typename T>
+static auto bind_audio_progress(T &o, long) -> decltype(o.audio_set_progress = &on_audio_progress_val, void()) {
+    o.audio_set_progress = &on_audio_progress_val;
+}
+
+static void bind_audio_progress(...) {}
+
 template <typename R, typename... Args>
 static R noop_cb(Args...) {
     if constexpr (std::is_same_v<R, void>) {
@@ -60,10 +179,7 @@ DEF_OPTIONAL_BINDER(video_pause)
 DEF_OPTIONAL_BINDER(video_resume)
 DEF_OPTIONAL_BINDER(video_report_size)
 DEF_OPTIONAL_BINDER(video_set_codec)
-DEF_OPTIONAL_BINDER(audio_set_metadata)
-DEF_OPTIONAL_BINDER(audio_set_coverart)
 DEF_OPTIONAL_BINDER(audio_stop_coverart_rendering)
-DEF_OPTIONAL_BINDER(audio_set_progress)
 DEF_OPTIONAL_BINDER(audio_set_client_volume)
 DEF_OPTIONAL_BINDER(audio_get_format)
 DEF_OPTIONAL_BINDER(report_client_request)
@@ -90,7 +206,7 @@ static BOOL WINAPI on_ctrl_c(DWORD ctrl_type) {
 
 static void on_log(void *cls, int level, const char *msg) {
     (void)cls;
-    if (level <= LOGGER_INFO && msg) {
+    if (level <= LOGGER_WARNING && msg) {
         printf("[UxPlay] %s\n", msg);
         fflush(stdout);
     }
@@ -131,6 +247,10 @@ static void on_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
     if (g_audio_packets == 1) {
         printf("[AUDIO] Primer paquete recibido (%d bytes, ct=%u)\n", data->data_len, (unsigned)data->ct);
         fflush(stdout);
+    }
+    /* Si llega audio sin video despues de ~15 paquetes, abre la interfaz estilo Apple Music */
+    if (g_video_frames == 0 && g_audio_packets == 15) {
+        video_notify_audio_active();
     }
     audio_feed_packet(data->data, data->data_len, data->ct);
 }
@@ -176,6 +296,7 @@ static void get_hw_mac(char hw_addr[6]) {
 }
 
 int main(int argc, char *argv[]) {
+    enable_per_monitor_dpi();
     SetUnhandledExceptionFilter(on_unhandled_crash);
 
     WSADATA wsa;
@@ -186,15 +307,27 @@ int main(int argc, char *argv[]) {
 
     SetConsoleCtrlHandler(on_ctrl_c, TRUE);
 
-    char server_name[128] = "AirPlay-PC";
-    if (argc >= 3 && strcmp(argv[1], "--name") == 0) {
-        snprintf(server_name, sizeof(server_name), "%s", argv[2]);
-    } else {
+    char server_name[128] = {0};
+    const char *custom_cfg = NULL;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--name") == 0) {
+            snprintf(server_name, sizeof(server_name), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--config") == 0) {
+            custom_cfg = argv[++i];
+        }
+    }
+    if (server_name[0] == '\0') {
         DWORD sz = sizeof(server_name);
         if (!GetComputerNameA(server_name, &sz)) {
             snprintf(server_name, sizeof(server_name), "AirPlay-PC");
         }
     }
+
+    config_init_path(custom_cfg, g_cfg_path, (int)sizeof(g_cfg_path));
+    config_load_or_create(g_cfg_path, &g_cfg);
+
+    int cfg_w = 0, cfg_h = 0, cfg_fps = 0;
+    config_resolve_video(&g_cfg, &cfg_w, &cfg_h, &cfg_fps);
 
     char hw_addr[6];
     get_hw_mac(hw_addr);
@@ -214,31 +347,37 @@ int main(int argc, char *argv[]) {
     }
 
     printf("===================================================\n");
-    printf(" AirPlay Etapa 2 - Direct3D 11 + WASAPI (sin Bonjour)\n");
+    printf(" AirPlay Etapa 2.1 - Direct3D 11 + WASAPI + Apple Music UI\n");
     printf("===================================================\n");
-    printf("Nombre visible en iPhone: %s\n", server_name);
-    printf("ID de dispositivo:        %s\n", device_id);
-    printf("Atajos ventana: Doble clic o 'F' = Pantalla completa | Esc = Salir\n");
+    printf("Nombre visible: %s\n", server_name);
+    printf("Configuracion:  %s\n", g_cfg_path);
+    printf("Calidad activa: preset=%s (%dx%d @ %dfps) | vsync=%d | aspect=%d | audio=%dms\n",
+           g_cfg.preset, cfg_w, cfg_h, cfg_fps, g_cfg.vsync, g_cfg.lock_aspect, g_cfg.audio_buffer_ms);
+    printf("Controles:      Clic derecho = Ajustes | Doble clic o 'F' = Pantalla completa\n");
     fflush(stdout);
 
-    if (video_init(server_name) != 0) {
+    if (video_init(server_name, &g_cfg, on_ui_config_changed) != 0) {
         fprintf(stderr, "Error al iniciar modulo de video Direct3D 11.\n");
         WSACleanup();
         return 1;
     }
-    if (audio_init() != 0) {
+    if (audio_init(g_cfg.audio_buffer_ms) != 0) {
         fprintf(stderr, "Aviso: no se pudo iniciar audio WASAPI, continuando solo con video.\n");
     }
 
     raop_callbacks_t cbs;
     memset(&cbs, 0, sizeof(cbs));
-    cbs.conn_init        = on_conn_init;
-    cbs.conn_destroy     = on_conn_destroy;
-    cbs.video_process    = on_video_process;
-    cbs.audio_process    = on_audio_process;
-    cbs.audio_flush      = on_audio_flush;
-    cbs.video_flush      = on_video_flush;
-    cbs.audio_set_volume = on_audio_volume;
+    cbs.conn_init           = on_conn_init;
+    cbs.conn_destroy        = on_conn_destroy;
+    cbs.video_process       = on_video_process;
+    cbs.audio_process       = on_audio_process;
+    cbs.audio_flush         = on_audio_flush;
+    cbs.video_flush         = on_video_flush;
+    cbs.audio_set_volume    = on_audio_volume;
+    cbs.audio_set_metadata  = on_audio_metadata;
+    cbs.audio_set_coverart  = on_audio_coverart;
+
+    bind_audio_progress(cbs, 0);
 
     try_bind_conn_feedback(cbs, 0);
     try_bind_conn_reset(cbs, 0);
@@ -248,10 +387,7 @@ int main(int argc, char *argv[]) {
     try_bind_video_resume(cbs, 0);
     try_bind_video_report_size(cbs, 0);
     try_bind_video_set_codec(cbs, 0);
-    try_bind_audio_set_metadata(cbs, 0);
-    try_bind_audio_set_coverart(cbs, 0);
     try_bind_audio_stop_coverart_rendering(cbs, 0);
-    try_bind_audio_set_progress(cbs, 0);
     try_bind_audio_set_client_volume(cbs, 0);
     try_bind_audio_get_format(cbs, 0);
     try_bind_report_client_request(cbs, 0);
@@ -260,19 +396,12 @@ int main(int argc, char *argv[]) {
     try_bind_check_register(cbs, 0);
     try_bind_export_dacp(cbs, 0);
 
-    /* Seguro final: si UxPlay tiene algun callback extra no listado, evita salto a 0x0 */
     uintptr_t *slots = reinterpret_cast<uintptr_t *>(&cbs);
     size_t num_slots = sizeof(cbs) / sizeof(uintptr_t);
-    int patched = 0;
     for (size_t i = 1; i < num_slots; i++) {
         if (slots[i] == 0) {
             slots[i] = reinterpret_cast<uintptr_t>(&generic_fallback_cb);
-            patched++;
         }
-    }
-    if (patched > 0) {
-        printf("[UxPlay] %d callback(s) adicional(es) protegidos con fallback.\n", patched);
-        fflush(stdout);
     }
 
     raop_t *raop = raop_init(&cbs);
@@ -283,6 +412,7 @@ int main(int argc, char *argv[]) {
         WSACleanup();
         return 1;
     }
+    g_raop = raop;
 
     if (raop_init2(raop, 0, device_id, keyfile) != 0) {
         fprintf(stderr, "Error: raop_init2 fallo.\n");
@@ -293,12 +423,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    raop_set_log_level(raop, LOGGER_INFO);
+    raop_set_log_level(raop, LOGGER_WARNING);
     raop_set_log_callback(raop, on_log, NULL);
-    raop_set_plist(raop, "width", 1920);
-    raop_set_plist(raop, "height", 1080);
-    raop_set_plist(raop, "refreshRate", 60);
-    raop_set_plist(raop, "maxFPS", 60);
+    apply_raop_plist(raop, &g_cfg);
 
     int dnssd_err = 0;
     dnssd_t *dnssd = dnssd_init(server_name, (int)strlen(server_name), hw_addr, 6, &dnssd_err, 0);
@@ -329,12 +456,26 @@ int main(int argc, char *argv[]) {
     dnssd_register_airplay(dnssd, port);
 
     printf("Servidor escuchando en puerto TCP %u.\n", (unsigned)port);
-    printf("En tu iPhone: Centro de Control -> Duplicar pantalla -> %s\n", server_name);
     printf("Presiona Ctrl+C para detener.\n\n");
     fflush(stdout);
 
+    ULONGLONG last_cfg_poll = GetTickCount64();
     while (g_keep_running && raop_is_running(raop)) {
         Sleep(200);
+        ULONGLONG now = GetTickCount64();
+        if (now - last_cfg_poll >= 500) {
+            last_cfg_poll = now;
+            if (config_check_reload(g_cfg_path, &g_cfg)) {
+                video_apply_config(&g_cfg);
+                audio_set_max_latency_ms(g_cfg.audio_buffer_ms);
+                apply_raop_plist(raop, &g_cfg);
+                int nw = 0, nh = 0, nfps = 0;
+                config_resolve_video(&g_cfg, &nw, &nh, &nfps);
+                printf("[CONFIG] Recargado desde archivo: preset=%s (%dx%d @ %dfps) | vsync=%d | aspect=%d | audio=%dms\n",
+                       g_cfg.preset, nw, nh, nfps, g_cfg.vsync, g_cfg.lock_aspect, g_cfg.audio_buffer_ms);
+                fflush(stdout);
+            }
+        }
     }
 
     printf("\nCerrando receptor...\n");

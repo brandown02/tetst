@@ -9,22 +9,44 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/log.h>
 }
 
 #include "video_d3d11.h"
+#include "music_ui.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
-#define WM_APP_NEW_FRAME (WM_APP + 1)
-#define WM_APP_HIDE      (WM_APP + 2)
-#define WM_APP_QUIT      (WM_APP + 3)
+#define WM_APP_NEW_FRAME    (WM_APP + 1)
+#define WM_APP_HIDE         (WM_APP + 2)
+#define WM_APP_QUIT         (WM_APP + 3)
+#define WM_APP_MUSIC_REDRAW (WM_APP + 4)
+
+#define TIMER_MUSIC_TICK 101
+
+#define MENU_PRESET_LOW      2001
+#define MENU_PRESET_BALANCED 2002
+#define MENU_PRESET_HIGH     2003
+#define MENU_PRESET_ULTRA    2004
+#define MENU_FPS_30          2010
+#define MENU_FPS_60          2011
+#define MENU_TOGGLE_VSYNC    2020
+#define MENU_TOGGLE_ASPECT   2021
+#define MENU_FULLSCREEN      2030
+
+enum DisplayMode {
+    MODE_IDLE = 0,
+    MODE_VIDEO = 1,
+    MODE_MUSIC = 2
+};
 
 static const char *g_hlsl =
     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -50,12 +72,21 @@ struct VideoState {
     AVFrame *av_frame;
     AVPacket *av_pkt;
     SwsContext *sws_ctx;
+    int sws_w;
+    int sws_h;
+    int sws_fmt;
+    int sws_range;
+    int sws_cs;
 
     uint8_t *bgra_buf;
     int bgra_w;
     int bgra_h;
     int bgra_stride;
     int frame_dirty;
+    volatile LONG mode;
+
+    AirPlayConfig cfg;
+    VideoConfigChangedCb on_cfg_change;
 
     HANDLE ui_thread;
     HANDLE ui_ready_ev;
@@ -194,8 +225,17 @@ static void d3d_cleanup(void) {
     g_v.tex_h = 0;
 }
 
-static void resize_window_to_video(HWND hwnd, int vid_w, int vid_h) {
-    if (vid_w <= 0 || vid_h <= 0 || g_v.is_fullscreen || IsZoomed(hwnd)) return;
+static void get_non_client_size(HWND hwnd, int *out_w, int *out_h) {
+    DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+    DWORD ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    RECT adj = { 0, 0, 0, 0 };
+    AdjustWindowRectEx(&adj, style, FALSE, ex_style);
+    if (out_w) *out_w = adj.right - adj.left;
+    if (out_h) *out_h = adj.bottom - adj.top;
+}
+
+static void resize_window_to_content(HWND hwnd, int content_w, int content_h, int is_music) {
+    if (content_w <= 0 || content_h <= 0 || g_v.is_fullscreen || IsZoomed(hwnd)) return;
 
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi;
@@ -204,31 +244,86 @@ static void resize_window_to_video(HWND hwnd, int vid_w, int vid_h) {
 
     int work_w = mi.rcWork.right - mi.rcWork.left;
     int work_h = mi.rcWork.bottom - mi.rcWork.top;
-    int max_w = (int)(work_w * 0.82);
-    int max_h = (int)(work_h * 0.82);
 
-    double scale = (double)max_h / (double)vid_h;
-    if ((double)vid_w * scale > (double)max_w) {
-        scale = (double)max_w / (double)vid_w;
+    int target_cw, target_ch;
+    if (is_music) {
+        target_ch = (int)(work_h * 0.56);
+        if (target_ch < 460) target_ch = 460;
+        if (target_ch > 620) target_ch = 620;
+        target_cw = (int)lround((double)target_ch * ((double)content_w / (double)content_h));
+    } else {
+        int max_w = (int)(work_w * 0.85);
+        int max_h = (int)(work_h * 0.85);
+        double scale = (double)max_h / (double)content_h;
+        if ((double)content_w * scale > (double)max_w) {
+            scale = (double)max_w / (double)content_w;
+        }
+        if (scale > 1.0) scale = 1.0;
+        target_cw = (int)lround(content_w * scale);
+        target_ch = (int)lround(content_h * scale);
+        if (target_cw < 240) target_cw = 240;
+        if (target_ch < 240) target_ch = 240;
     }
-    if (scale > 1.0) scale = 1.0;
 
-    int target_cw = (int)(vid_w * scale);
-    int target_ch = (int)(vid_h * scale);
-    if (target_cw < 240) target_cw = 240;
-    if (target_ch < 240) target_ch = 240;
-
-    DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
-    DWORD ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    RECT adj = { 0, 0, target_cw, target_ch };
-    AdjustWindowRectEx(&adj, style, FALSE, ex_style);
-
-    int win_w = adj.right - adj.left;
-    int win_h = adj.bottom - adj.top;
+    int nc_w = 0, nc_h = 0;
+    get_non_client_size(hwnd, &nc_w, &nc_h);
+    int win_w = target_cw + nc_w;
+    int win_h = target_ch + nc_h;
     int x = mi.rcWork.left + (work_w - win_w) / 2;
     int y = mi.rcWork.top + (work_h - win_h) / 2;
 
     SetWindowPos(hwnd, NULL, x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void enforce_aspect_ratio_on_sizing(HWND hwnd, WPARAM edge, RECT *r) {
+    if (!g_v.cfg.lock_aspect || g_v.is_fullscreen || g_v.tex_w <= 0 || g_v.tex_h <= 0) return;
+
+    double ar = (double)g_v.tex_w / (double)g_v.tex_h;
+    int nc_w = 0, nc_h = 0;
+    get_non_client_size(hwnd, &nc_w, &nc_h);
+
+    int cw = (r->right - r->left) - nc_w;
+    int ch = (r->bottom - r->top) - nc_h;
+    int min_side = 240;
+
+    if (edge == WMSZ_LEFT || edge == WMSZ_RIGHT) {
+        if (cw < min_side) cw = min_side;
+        int new_ch = (int)lround((double)cw / ar);
+        if (new_ch < min_side) {
+            new_ch = min_side;
+            cw = (int)lround((double)new_ch * ar);
+        }
+        if (edge == WMSZ_LEFT) r->left = r->right - (cw + nc_w);
+        else r->right = r->left + (cw + nc_w);
+        r->bottom = r->top + (new_ch + nc_h);
+    } else if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
+        if (ch < min_side) ch = min_side;
+        int new_cw = (int)lround((double)ch * ar);
+        if (new_cw < min_side) {
+            new_cw = min_side;
+            ch = (int)lround((double)new_cw / ar);
+        }
+        if (edge == WMSZ_TOP) r->top = r->bottom - (ch + nc_h);
+        else r->bottom = r->top + (ch + nc_h);
+        r->right = r->left + (new_cw + nc_w);
+    } else {
+        if (cw < min_side) cw = min_side;
+        int new_ch = (int)lround((double)cw / ar);
+        if (new_ch < min_side) {
+            new_ch = min_side;
+            cw = (int)lround((double)new_ch * ar);
+        }
+        if (edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT) {
+            r->left = r->right - (cw + nc_w);
+        } else {
+            r->right = r->left + (cw + nc_w);
+        }
+        if (edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT) {
+            r->top = r->bottom - (new_ch + nc_h);
+        } else {
+            r->bottom = r->top + (new_ch + nc_h);
+        }
+    }
 }
 
 static void toggle_fullscreen(HWND hwnd) {
@@ -260,11 +355,30 @@ static void toggle_fullscreen(HWND hwnd) {
     }
 }
 
+static void refresh_music_frame_locked(void) {
+    if (g_v.mode != MODE_MUSIC) return;
+    EnterCriticalSection(&g_v.frame_lock);
+    if (g_v.bgra_w != MUSIC_UI_W || g_v.bgra_h != MUSIC_UI_H || !g_v.bgra_buf) {
+        free(g_v.bgra_buf);
+        g_v.bgra_w = MUSIC_UI_W;
+        g_v.bgra_h = MUSIC_UI_H;
+        g_v.bgra_stride = MUSIC_UI_W * 4;
+        g_v.bgra_buf = (uint8_t *)malloc((size_t)g_v.bgra_stride * (size_t)MUSIC_UI_H);
+    }
+    if (g_v.bgra_buf) {
+        if (music_ui_render_bgra(g_v.bgra_buf, MUSIC_UI_W, MUSIC_UI_H) == 0) {
+            g_v.frame_dirty = 1;
+        }
+    }
+    LeaveCriticalSection(&g_v.frame_lock);
+}
+
 static void d3d_render(void) {
     if (!g_v.device || !g_v.ctx || !g_v.swapchain || !g_v.rtv) return;
 
     int size_changed = 0;
     int new_w = 0, new_h = 0;
+    int is_music = (g_v.mode == MODE_MUSIC);
 
     EnterCriticalSection(&g_v.frame_lock);
     if (g_v.frame_dirty && g_v.bgra_buf && g_v.bgra_w > 0 && g_v.bgra_h > 0) {
@@ -311,9 +425,11 @@ static void d3d_render(void) {
     LeaveCriticalSection(&g_v.frame_lock);
 
     if (size_changed) {
-        printf("[VIDEO] Resolucion: %dx%d\n", new_w, new_h);
-        fflush(stdout);
-        resize_window_to_video(g_v.hwnd, new_w, new_h);
+        if (!is_music) {
+            printf("[VIDEO] Resolucion recibida: %dx%d\n", new_w, new_h);
+            fflush(stdout);
+        }
+        resize_window_to_content(g_v.hwnd, new_w, new_h, is_music);
         if (!IsWindowVisible(g_v.hwnd)) {
             ShowWindow(g_v.hwnd, SW_SHOW);
             SetForegroundWindow(g_v.hwnd);
@@ -358,16 +474,80 @@ static void d3d_render(void) {
         g_v.ctx->Draw(3, 0);
     }
 
-    g_v.swapchain->Present(1, 0);
+    g_v.swapchain->Present(g_v.cfg.vsync ? 1 : 0, 0);
+}
+
+static void show_context_menu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    HMENU sub_q = CreatePopupMenu();
+    HMENU sub_fps = CreatePopupMenu();
+
+    AppendMenuW(sub_q, MF_STRING | (strcmp(g_v.cfg.preset, "low") == 0 ? MF_CHECKED : 0), MENU_PRESET_LOW, L"Baja (720p)");
+    AppendMenuW(sub_q, MF_STRING | (strcmp(g_v.cfg.preset, "balanced") == 0 ? MF_CHECKED : 0), MENU_PRESET_BALANCED, L"Equilibrada (1080p)");
+    AppendMenuW(sub_q, MF_STRING | (strcmp(g_v.cfg.preset, "high") == 0 ? MF_CHECKED : 0), MENU_PRESET_HIGH, L"Alta (1440p)");
+    AppendMenuW(sub_q, MF_STRING | (strcmp(g_v.cfg.preset, "ultra") == 0 ? MF_CHECKED : 0), MENU_PRESET_ULTRA, L"Ultra (4K)");
+
+    AppendMenuW(sub_fps, MF_STRING | (g_v.cfg.fps <= 30 ? MF_CHECKED : 0), MENU_FPS_30, L"30 FPS");
+    AppendMenuW(sub_fps, MF_STRING | (g_v.cfg.fps > 30 ? MF_CHECKED : 0), MENU_FPS_60, L"60 FPS");
+
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub_q, L"Calidad (al reconectar)");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub_fps, L"Cuadros por segundo (al reconectar)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (g_v.cfg.vsync ? MF_CHECKED : 0), MENU_TOGGLE_VSYNC, L"VSync (evitar tearing)");
+    AppendMenuW(menu, MF_STRING | (g_v.cfg.lock_aspect ? MF_CHECKED : 0), MENU_TOGGLE_ASPECT, L"Mantener relaci\u00F3n de aspecto");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (g_v.is_fullscreen ? MF_CHECKED : 0), MENU_FULLSCREEN, L"Pantalla completa (F)");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    UINT cmd = (UINT)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(menu);
+
+    int cfg_changed = 0;
+    switch (cmd) {
+        case MENU_PRESET_LOW:      snprintf(g_v.cfg.preset, sizeof(g_v.cfg.preset), "low");      g_v.cfg.width = 0; g_v.cfg.height = 0; cfg_changed = 1; break;
+        case MENU_PRESET_BALANCED: snprintf(g_v.cfg.preset, sizeof(g_v.cfg.preset), "balanced"); g_v.cfg.width = 0; g_v.cfg.height = 0; cfg_changed = 1; break;
+        case MENU_PRESET_HIGH:     snprintf(g_v.cfg.preset, sizeof(g_v.cfg.preset), "high");     g_v.cfg.width = 0; g_v.cfg.height = 0; cfg_changed = 1; break;
+        case MENU_PRESET_ULTRA:    snprintf(g_v.cfg.preset, sizeof(g_v.cfg.preset), "ultra");    g_v.cfg.width = 0; g_v.cfg.height = 0; cfg_changed = 1; break;
+        case MENU_FPS_30:          g_v.cfg.fps = 30; cfg_changed = 1; break;
+        case MENU_FPS_60:          g_v.cfg.fps = 60; cfg_changed = 1; break;
+        case MENU_TOGGLE_VSYNC:    g_v.cfg.vsync = !g_v.cfg.vsync; cfg_changed = 1; break;
+        case MENU_TOGGLE_ASPECT:   g_v.cfg.lock_aspect = !g_v.cfg.lock_aspect; cfg_changed = 1; break;
+        case MENU_FULLSCREEN:      toggle_fullscreen(hwnd); break;
+        default: break;
+    }
+
+    if (cfg_changed && g_v.on_cfg_change) {
+        g_v.on_cfg_change(&g_v.cfg);
+    }
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_APP_NEW_FRAME:
+            if (g_v.mode == MODE_VIDEO) {
+                KillTimer(hwnd, TIMER_MUSIC_TICK);
+            }
             d3d_render();
             return 0;
 
+        case WM_APP_MUSIC_REDRAW:
+            if (g_v.mode == MODE_MUSIC) {
+                refresh_music_frame_locked();
+                d3d_render();
+                SetTimer(hwnd, TIMER_MUSIC_TICK, 500, NULL);
+            }
+            return 0;
+
+        case WM_TIMER:
+            if (wp == TIMER_MUSIC_TICK && g_v.mode == MODE_MUSIC && IsWindowVisible(hwnd)) {
+                refresh_music_frame_locked();
+                d3d_render();
+            }
+            return 0;
+
         case WM_APP_HIDE:
+            KillTimer(hwnd, TIMER_MUSIC_TICK);
             if (g_v.is_fullscreen) toggle_fullscreen(hwnd);
             ShowWindow(hwnd, SW_HIDE);
             safe_release(g_v.video_srv);
@@ -377,8 +557,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_APP_QUIT:
+            KillTimer(hwnd, TIMER_MUSIC_TICK);
             DestroyWindow(hwnd);
             return 0;
+
+        case WM_SIZING:
+            enforce_aspect_ratio_on_sizing(hwnd, wp, (RECT *)lp);
+            return TRUE;
 
         case WM_SIZE:
             if (wp != SIZE_MINIMIZED && g_v.swapchain) {
@@ -411,6 +596,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             toggle_fullscreen(hwnd);
             return 0;
 
+        case WM_RBUTTONUP:
+            show_context_menu(hwnd);
+            return 0;
+
         case WM_KEYDOWN:
             if (wp == 'F' || wp == VK_F11) {
                 toggle_fullscreen(hwnd);
@@ -420,6 +609,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_CLOSE:
+            KillTimer(hwnd, TIMER_MUSIC_TICK);
             if (g_v.is_fullscreen) toggle_fullscreen(hwnd);
             ShowWindow(hwnd, SW_HIDE);
             return 0;
@@ -483,13 +673,18 @@ static DWORD WINAPI ui_thread_proc(LPVOID arg) {
     return 0;
 }
 
-extern "C" int video_init(const char *window_title) {
+extern "C" int video_init(const char *window_title, const AirPlayConfig *initial_cfg, VideoConfigChangedCb on_cfg_change) {
     memset(&g_v, 0, sizeof(g_v));
     InitializeCriticalSection(&g_v.dec_lock);
     InitializeCriticalSection(&g_v.frame_lock);
     g_v.locks_ready = 1;
+    g_v.on_cfg_change = on_cfg_change;
+    if (initial_cfg) g_v.cfg = *initial_cfg;
+    else config_defaults(&g_v.cfg);
 
+    av_log_set_level(AV_LOG_ERROR);
     snprintf(g_v.title, sizeof(g_v.title), "%s", window_title ? window_title : "AirPlay");
+    music_ui_init(g_v.title);
 
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!codec) {
@@ -520,8 +715,14 @@ extern "C" int video_init(const char *window_title) {
     return g_v.hwnd ? 0 : -1;
 }
 
+extern "C" void video_apply_config(const AirPlayConfig *cfg) {
+    if (!cfg) return;
+    g_v.cfg = *cfg;
+}
+
 extern "C" void video_feed_h264(const uint8_t *data, int len) {
     if (!data || len <= 0 || !g_v.codec_ctx || !g_v.hwnd) return;
+    InterlockedExchange(&g_v.mode, MODE_VIDEO);
 
     EnterCriticalSection(&g_v.dec_lock);
     if (av_new_packet(g_v.av_pkt, len) == 0) {
@@ -532,12 +733,38 @@ extern "C" void video_feed_h264(const uint8_t *data, int len) {
                 int h = g_v.av_frame->height;
                 if (w <= 0 || h <= 0) continue;
 
-                g_v.sws_ctx = sws_getCachedContext(
-                    g_v.sws_ctx,
-                    w, h, (AVPixelFormat)g_v.av_frame->format,
-                    w, h, AV_PIX_FMT_BGRA,
-                    SWS_BILINEAR, NULL, NULL, NULL
-                );
+                /* Normalizar YUVJ obsoleto a YUV + rango explicito (elimina spam de swscaler y corrige colores) */
+                AVPixelFormat src_fmt = (AVPixelFormat)g_v.av_frame->format;
+                int src_range = (g_v.av_frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+                if (src_fmt == AV_PIX_FMT_YUVJ420P) { src_fmt = AV_PIX_FMT_YUV420P; src_range = 1; }
+                else if (src_fmt == AV_PIX_FMT_YUVJ422P) { src_fmt = AV_PIX_FMT_YUV422P; src_range = 1; }
+                else if (src_fmt == AV_PIX_FMT_YUVJ444P) { src_fmt = AV_PIX_FMT_YUV444P; src_range = 1; }
+
+                int cs = SWS_CS_ITU709;
+                if (g_v.av_frame->colorspace == AVCOL_SPC_BT470BG ||
+                    g_v.av_frame->colorspace == AVCOL_SPC_SMPTE170M) {
+                    cs = SWS_CS_ITU601;
+                }
+
+                if (!g_v.sws_ctx || g_v.sws_w != w || g_v.sws_h != h ||
+                    g_v.sws_fmt != (int)src_fmt || g_v.sws_range != src_range || g_v.sws_cs != cs) {
+                    g_v.sws_ctx = sws_getCachedContext(
+                        g_v.sws_ctx,
+                        w, h, src_fmt,
+                        w, h, AV_PIX_FMT_BGRA,
+                        SWS_BICUBIC | SWS_ACCURATE_RND, NULL, NULL, NULL
+                    );
+                    if (g_v.sws_ctx) {
+                        const int *inv_table = sws_getCoefficients(cs);
+                        const int *dst_table = sws_getCoefficients(SWS_CS_ITU709);
+                        sws_setColorspaceDetails(g_v.sws_ctx, inv_table, src_range, dst_table, 1, 0, 1 << 16, 1 << 16);
+                        g_v.sws_w = w;
+                        g_v.sws_h = h;
+                        g_v.sws_fmt = (int)src_fmt;
+                        g_v.sws_range = src_range;
+                        g_v.sws_cs = cs;
+                    }
+                }
                 if (!g_v.sws_ctx) continue;
 
                 EnterCriticalSection(&g_v.frame_lock);
@@ -569,6 +796,39 @@ extern "C" void video_feed_h264(const uint8_t *data, int len) {
     LeaveCriticalSection(&g_v.dec_lock);
 }
 
+extern "C" void video_notify_audio_active(void) {
+    if (!g_v.hwnd) return;
+    if (InterlockedCompareExchange(&g_v.mode, MODE_MUSIC, MODE_IDLE) == MODE_IDLE) {
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
+extern "C" void video_on_music_metadata(const char *title, const char *artist, const char *album) {
+    music_ui_set_metadata(title, artist, album);
+    if (!g_v.hwnd) return;
+    if (g_v.mode != MODE_VIDEO) {
+        InterlockedExchange(&g_v.mode, MODE_MUSIC);
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
+extern "C" void video_on_music_coverart(const uint8_t *bytes, int len) {
+    music_ui_set_coverart(bytes, len);
+    if (!g_v.hwnd) return;
+    if (g_v.mode != MODE_VIDEO) {
+        InterlockedExchange(&g_v.mode, MODE_MUSIC);
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
+extern "C" void video_on_music_progress(uint32_t start, uint32_t curr, uint32_t end) {
+    music_ui_set_progress(start, curr, end);
+    if (!g_v.hwnd) return;
+    if (g_v.mode == MODE_MUSIC) {
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
 extern "C" void video_flush_decoder(void) {
     if (!g_v.locks_ready) return;
     EnterCriticalSection(&g_v.dec_lock);
@@ -577,7 +837,9 @@ extern "C" void video_flush_decoder(void) {
 }
 
 extern "C" void video_on_disconnect(void) {
+    InterlockedExchange(&g_v.mode, MODE_IDLE);
     video_flush_decoder();
+    music_ui_clear();
     if (g_v.hwnd) {
         PostMessageW(g_v.hwnd, WM_APP_HIDE, 0, 0);
     }
@@ -602,6 +864,7 @@ extern "C" void video_destroy(void) {
     if (g_v.codec_ctx) { avcodec_free_context(&g_v.codec_ctx); }
     free(g_v.bgra_buf);
     g_v.bgra_buf = NULL;
+    music_ui_destroy();
     if (g_v.locks_ready) {
         DeleteCriticalSection(&g_v.frame_lock);
         DeleteCriticalSection(&g_v.dec_lock);
