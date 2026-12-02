@@ -130,6 +130,8 @@ struct VideoState {
     float vp_w;
     float vp_h;
     int hover_hand;
+    int drag_active;
+    int tracking_mouse;
 
     int is_fullscreen;
     WINDOWPLACEMENT saved_placement;
@@ -303,9 +305,9 @@ static void resize_window_to_content(HWND hwnd, int content_w, int content_h, in
 
     int target_cw, target_ch;
     if (is_music) {
-        target_ch = (int)(work_h * 0.62);
-        if (target_ch < 500) target_ch = 500;
-        if (target_ch > 680) target_ch = 680;
+        target_ch = (int)(work_h * 0.74);
+        if (target_ch < 580) target_ch = 580;
+        if (target_ch > 820) target_ch = 820;
         target_cw = (int)lround((double)target_ch * ((double)content_w / (double)content_h));
     } else {
         int max_w = (int)(work_w * 0.85);
@@ -547,33 +549,73 @@ static int client_to_music_coords(int mx, int my, float *out_vx, float *out_vy) 
     return 1;
 }
 
-static int handle_music_click(int mx, int my) {
+static void update_music_timer(HWND hwnd) {
+    if (!hwnd || g_v.mode != MODE_MUSIC) return;
+    UINT want = (UINT)music_ui_recommended_tick_ms();
+    if (g_v.music_timer_ms != want) {
+        g_v.music_timer_ms = want;
+        SetTimer(hwnd, TIMER_MUSIC_TICK, want, NULL);
+    }
+}
+
+static void save_offset_from_ui(void) {
+    int ms = music_ui_get_lyrics_offset_ms();
+    if (g_v.cfg.lyrics_offset_ms != ms) {
+        g_v.cfg.lyrics_offset_ms = ms;
+        if (g_v.on_cfg_change) g_v.on_cfg_change(&g_v.cfg);
+    }
+}
+
+static void handle_music_down(HWND hwnd, int mx, int my) {
     float vx = 0.0f, vy = 0.0f;
-    if (!client_to_music_coords(mx, my, &vx, &vy)) return 0;
-    int act = music_ui_on_click(vx, vy);
+    if (!client_to_music_coords(mx, my, &vx, &vy)) return;
+    int act = music_ui_on_mouse_down(vx, vy);
+    if (act == MUSIC_ACT_SEEK || act == MUSIC_ACT_OFFSET_PILL) {
+        g_v.drag_active = 1;
+        SetCapture(hwnd);
+        refresh_music_frame_locked();
+        d3d_render();
+        update_music_timer(hwnd);
+    }
+}
+
+static void handle_music_up(HWND hwnd, int mx, int my) {
+    if (g_v.drag_active) {
+        g_v.drag_active = 0;
+        if (GetCapture() == hwnd) ReleaseCapture();
+    }
+    float vx = 0.0f, vy = 0.0f;
+    client_to_music_coords(mx, my, &vx, &vy);
+    int seek_ms = -1;
+    int offset_changed = 0;
+    int act = music_ui_on_mouse_up(vx, vy, &seek_ms, &offset_changed);
+
     if (act == MUSIC_ACT_PREV) {
         dacp_send_command_async("previtem");
-        return 1;
     } else if (act == MUSIC_ACT_PLAYPAUSE) {
         music_ui_toggle_play_optimistic();
         refresh_music_frame_locked();
         d3d_render();
         dacp_send_command_async("playpause");
-        return 1;
     } else if (act == MUSIC_ACT_NEXT) {
         dacp_send_command_async("nextitem");
-        return 1;
+    } else if (act == MUSIC_ACT_SEEK && seek_ms >= 0) {
+        char cmd[96];
+        snprintf(cmd, sizeof(cmd), "setproperty?dacp.playingtime=%d", seek_ms);
+        dacp_send_command_async(cmd);
+        refresh_music_frame_locked();
+        d3d_render();
+        update_music_timer(hwnd);
+    } else if (act == MUSIC_ACT_OFFSET_PILL) {
+        if (offset_changed) save_offset_from_ui();
+        refresh_music_frame_locked();
+        d3d_render();
+        update_music_timer(hwnd);
     } else if (act == MUSIC_ACT_LYRICS || act == MUSIC_ACT_QUEUE) {
         refresh_music_frame_locked();
         d3d_render();
-        UINT want = (UINT)music_ui_recommended_tick_ms();
-        if (g_v.hwnd && g_v.music_timer_ms != want) {
-            g_v.music_timer_ms = want;
-            SetTimer(g_v.hwnd, TIMER_MUSIC_TICK, want, NULL);
-        }
-        return 1;
+        update_music_timer(hwnd);
     }
-    return 0;
 }
 
 static void show_context_menu(HWND hwnd, int from_tray) {
@@ -689,11 +731,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 music_ui_set_playing_state(audio_is_playing_recent(), 0);
                 refresh_music_frame_locked();
                 d3d_render();
-                UINT want = (UINT)music_ui_recommended_tick_ms();
-                if (g_v.music_timer_ms != want) {
-                    g_v.music_timer_ms = want;
-                    SetTimer(hwnd, TIMER_MUSIC_TICK, want, NULL);
-                }
+                update_music_timer(hwnd);
             }
             return 0;
 
@@ -702,11 +740,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 music_ui_set_playing_state(audio_is_playing_recent(), 0);
                 refresh_music_frame_locked();
                 d3d_render();
-                UINT want = (UINT)music_ui_recommended_tick_ms();
-                if (g_v.music_timer_ms != want) {
-                    g_v.music_timer_ms = want;
-                    SetTimer(hwnd, TIMER_MUSIC_TICK, want, NULL);
-                }
+                update_music_timer(hwnd);
             }
             return 0;
 
@@ -714,6 +748,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, TIMER_MUSIC_TICK);
             g_v.music_timer_ms = 0;
             g_v.hover_hand = 0;
+            g_v.drag_active = 0;
             if (g_v.is_fullscreen) toggle_fullscreen(hwnd);
             ShowWindow(hwnd, SW_HIDE);
             safe_release(g_v.video_srv);
@@ -760,6 +795,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_MOUSEMOVE:
             if (g_v.mode == MODE_MUSIC) {
+                if (!g_v.tracking_mouse) {
+                    TRACKMOUSEEVENT tme;
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    tme.dwHoverTime = 0;
+                    if (TrackMouseEvent(&tme)) g_v.tracking_mouse = 1;
+                }
                 int mx = (int)(short)LOWORD(lp);
                 int my = (int)(short)HIWORD(lp);
                 float vx = -1.0f, vy = -1.0f;
@@ -769,26 +812,53 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (st == 1 || st == 2) {
                     refresh_music_frame_locked();
                     d3d_render();
+                    update_music_timer(hwnd);
                 }
+            }
+            return 0;
+
+        case WM_MOUSELEAVE:
+            g_v.tracking_mouse = 0;
+            g_v.hover_hand = 0;
+            if (g_v.mode == MODE_MUSIC && !g_v.drag_active) {
+                music_ui_on_mouse_leave();
+                refresh_music_frame_locked();
+                d3d_render();
+                update_music_timer(hwnd);
             }
             return 0;
 
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT && g_v.mode == MODE_MUSIC && g_v.hover_hand) {
-                SetCursor(LoadCursorW(NULL, MAKEINTRESOURCEW(32649))); /* IDC_HAND */
+                SetCursor(LoadCursorW(NULL, MAKEINTRESOURCEW(32649)));
                 return TRUE;
             }
             break;
 
+        case WM_LBUTTONDOWN:
+            if (g_v.mode == MODE_MUSIC) {
+                handle_music_down(hwnd, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+            }
+            return 0;
+
         case WM_LBUTTONUP:
             if (g_v.mode == MODE_MUSIC) {
-                handle_music_click((int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+                handle_music_up(hwnd, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
             }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            g_v.drag_active = 0;
             return 0;
 
         case WM_LBUTTONDBLCLK:
             if (g_v.mode == MODE_MUSIC) {
-                if (handle_music_click((int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
+                int mx = (int)(short)LOWORD(lp);
+                int my = (int)(short)HIWORD(lp);
+                float vx = -1.0f, vy = -1.0f;
+                if (client_to_music_coords(mx, my, &vx, &vy) && music_ui_hit_test(vx, vy) != MUSIC_ACT_NONE) {
+                    /* Tratar el segundo clic rapido sobre controles como bajada normal (evita triple toggle) */
+                    handle_music_down(hwnd, mx, my);
                     return 0;
                 }
             }
@@ -797,10 +867,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_MOUSEWHEEL:
             if (g_v.mode == MODE_MUSIC) {
-                short delta = (short)HIWORD(wp);
-                music_ui_on_scroll((int)delta);
+                POINT pt = { (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
+                ScreenToClient(hwnd, &pt);
+                float vx = -1.0f, vy = -1.0f;
+                client_to_music_coords(pt.x, pt.y, &vx, &vy);
+                int offset_changed = 0;
+                music_ui_on_scroll(vx, vy, (int)(short)HIWORD(wp), &offset_changed);
+                if (offset_changed) save_offset_from_ui();
                 refresh_music_frame_locked();
                 d3d_render();
+                update_music_timer(hwnd);
             }
             return 0;
 
@@ -827,13 +903,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     music_ui_toggle_lyrics();
                     refresh_music_frame_locked();
                     d3d_render();
-                    UINT want = (UINT)music_ui_recommended_tick_ms();
-                    g_v.music_timer_ms = want;
-                    SetTimer(hwnd, TIMER_MUSIC_TICK, want, NULL);
+                    update_music_timer(hwnd);
                 } else if (wp == 'Q') {
                     music_ui_toggle_queue();
                     refresh_music_frame_locked();
                     d3d_render();
+                    update_music_timer(hwnd);
+                } else if (wp == VK_OEM_6 || wp == VK_UP) {
+                    music_ui_nudge_offset_ms(100);
+                    save_offset_from_ui();
+                    refresh_music_frame_locked();
+                    d3d_render();
+                    update_music_timer(hwnd);
+                } else if (wp == VK_OEM_4 || wp == VK_DOWN) {
+                    music_ui_nudge_offset_ms(-100);
+                    save_offset_from_ui();
+                    refresh_music_frame_locked();
+                    d3d_render();
+                    update_music_timer(hwnd);
                 }
             }
             return 0;
@@ -841,6 +928,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE:
             KillTimer(hwnd, TIMER_MUSIC_TICK);
             g_v.music_timer_ms = 0;
+            g_v.drag_active = 0;
             if (g_v.is_fullscreen) toggle_fullscreen(hwnd);
             ShowWindow(hwnd, SW_HIDE);
             return 0;
@@ -869,7 +957,7 @@ static DWORD WINAPI ui_thread_proc(LPVOID arg) {
     wc.hInstance = hinst;
     wc.hIcon = g_v.hicon_big;
     wc.hIconSm = g_v.hicon_small;
-    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); /* IDC_ARROW */
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"AirPlayD3D11Window";
     RegisterClassExW(&wc);
@@ -882,7 +970,7 @@ static DWORD WINAPI ui_thread_proc(LPVOID arg) {
         L"AirPlayD3D11Window",
         wtitle,
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 480, 854,
+        CW_USEDEFAULT, CW_USEDEFAULT, 360, 780,
         NULL, NULL, hinst, NULL
     );
 

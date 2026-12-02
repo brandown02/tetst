@@ -36,7 +36,7 @@ extern "C" void config_defaults(AirPlayConfig *cfg) {
     cfg->vsync = 0;
     cfg->audio_buffer_ms = 100;
     cfg->lock_aspect = 1;
-    cfg->lyrics_offset_ms = 1250;
+    cfg->lyrics_offset_ms = 2200;
 }
 
 extern "C" void config_init_path(const char *custom_path, char *out_path, int out_cap) {
@@ -71,8 +71,8 @@ static void clamp_config(AirPlayConfig *cfg) {
     if (cfg->audio_buffer_ms < 25) cfg->audio_buffer_ms = 25;
     if (cfg->audio_buffer_ms > 250) cfg->audio_buffer_ms = 250;
     cfg->lock_aspect = cfg->lock_aspect ? 1 : 0;
-    if (cfg->lyrics_offset_ms < -5000) cfg->lyrics_offset_ms = -5000;
-    if (cfg->lyrics_offset_ms > 5000) cfg->lyrics_offset_ms = 5000;
+    if (cfg->lyrics_offset_ms < -2000) cfg->lyrics_offset_ms = -2000;
+    if (cfg->lyrics_offset_ms > 6000) cfg->lyrics_offset_ms = 6000;
 }
 
 static int parse_config_file(const char *path, AirPlayConfig *cfg) {

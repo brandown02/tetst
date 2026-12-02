@@ -23,7 +23,7 @@ struct DacpState {
 static DacpState g_d;
 
 struct DacpCmdArg {
-    char cmd[32];
+    char cmd[96];
 };
 
 static int send_http_cmd(const char *ip, uint16_t port, const char *active_remote, const char *cmd) {
