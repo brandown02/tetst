@@ -608,3 +608,5 @@ extern "C" void video_destroy(void) {
         g_v.locks_ready = 0;
     }
 }
+
+extern "C" void ff_aom_uninit_film_grain_params(void *s) { (void)s; }
