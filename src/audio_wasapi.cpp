@@ -66,10 +66,9 @@ static void ring_push(const uint8_t *pcm, size_t bytes) {
     if (!pcm || bytes == 0) return;
     EnterCriticalSection(&g_a.ring_lock);
 
-    /* Mantener baja latencia descartando audio viejo si se acumula demasiado */
     if (g_a.r_used + bytes > AUDIO_MAX_LATENCY_BYTES) {
         size_t drop = (g_a.r_used + bytes) - AUDIO_MAX_LATENCY_BYTES;
-        drop = (drop + 3) & ~(size_t)3; /* alinear a frame de 4 bytes (2ch * 16bit) */
+        drop = (drop + 3) & ~(size_t)3;
         if (drop >= g_a.r_used) {
             ring_clear_locked();
         } else {
@@ -196,6 +195,9 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     IMMDevice *device = NULL;
     IAudioClient *client = NULL;
     IAudioRenderClient *render = NULL;
+    WAVEFORMATEX wfx;
+    REFERENCE_TIME hns_buf = 600000; /* 60 ms */
+    UINT32 buf_frames = 0;
 
     hr = CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void **)&enumerator);
     if (FAILED(hr) || !enumerator) goto cleanup;
@@ -206,7 +208,6 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
     if (FAILED(hr) || !client) goto cleanup;
 
-    WAVEFORMATEX wfx;
     memset(&wfx, 0, sizeof(wfx));
     wfx.wFormatTag = WAVE_FORMAT_PCM;
     wfx.nChannels = 2;
@@ -215,7 +216,6 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     wfx.nBlockAlign = (WORD)(wfx.nChannels * wfx.wBitsPerSample / 8);
     wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
 
-    REFERENCE_TIME hns_buf = 600000; /* 60 ms */
     hr = client->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -226,7 +226,6 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
         goto cleanup;
     }
 
-    UINT32 buf_frames = 0;
     client->GetBufferSize(&buf_frames);
     hr = client->GetService(IID_IAudioRenderClient, (void **)&render);
     if (FAILED(hr) || !render) goto cleanup;
