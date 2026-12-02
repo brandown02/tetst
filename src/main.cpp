@@ -246,7 +246,11 @@ static BOOL WINAPI on_ctrl_c(DWORD ctrl_type) {
 
 static void on_log(void *cls, int level, const char *msg) {
     (void)cls;
-    if (level <= LOGGER_WARNING && msg) {
+    if (!msg) return;
+    if (level <= LOGGER_WARNING ||
+        strstr(msg, "raop_rtp") != NULL ||
+        strstr(msg, "error") != NULL ||
+        strstr(msg, "Error") != NULL) {
         printf("[UxPlay] %s\n", msg);
         fflush(stdout);
     }
@@ -315,6 +319,7 @@ static void on_video_flush(void *cls) {
 static void on_audio_volume(void *cls, float volume) {
     (void)cls;
     audio_set_volume_db(volume);
+    video_on_music_volume(audio_get_volume_linear());
 }
 
 static void get_hw_mac(char hw_addr[6]) {
@@ -476,7 +481,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    raop_set_log_level(raop, LOGGER_WARNING);
+    raop_set_log_level(raop, LOGGER_INFO);
     raop_set_log_callback(raop, on_log, NULL);
     apply_raop_plist(raop, &g_cfg);
 

@@ -20,6 +20,7 @@ void video_notify_audio_active(void);
 int  video_on_music_metadata(const char *title, const char *artist, const char *album);
 void video_on_music_coverart(const uint8_t *bytes, int len);
 void video_on_music_progress(uint32_t start, uint32_t curr, uint32_t end);
+void video_on_music_volume(float frac);
 void video_on_music_paused(void);
 void video_on_music_resumed(void);
 void video_on_disconnect(void);

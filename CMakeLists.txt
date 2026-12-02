@@ -31,6 +31,13 @@ add_executable(AirPlayStage2
     ${UXPLAY_LLHTTP}
 )
 
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/netutils.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/raop_rtp.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/raop_rtp_mirror.c"
+    PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/win_udp_fix.h"
+)
+
 target_include_directories(AirPlayStage2 BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib"

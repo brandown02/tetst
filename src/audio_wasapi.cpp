@@ -59,6 +59,7 @@ struct AudioState {
     volatile LONG running;
     HANDLE play_thread;
     float gain;
+    float volume_frac;
 };
 
 static AudioState g_a;
@@ -358,6 +359,7 @@ extern "C" int audio_init(int mirroring_latency_ms) {
     InitializeCriticalSection(&g_a.ring_lock);
     g_a.locks_ready = 1;
     g_a.gain = 1.0f;
+    g_a.volume_frac = 1.0f;
     g_a.running = 1;
     g_a.prebuffering = 1;
     audio_set_max_latency_ms(mirroring_latency_ms);
@@ -373,18 +375,41 @@ extern "C" int audio_init(int mirroring_latency_ms) {
 extern "C" void audio_set_volume_db(float volume_db) {
     if (volume_db <= -140.0f) {
         g_a.gain = 0.0f;
+        g_a.volume_frac = 0.0f;
     } else {
         float g = powf(10.0f, volume_db / 20.0f);
         if (g < 0.0f) g = 0.0f;
         if (g > 1.0f) g = 1.0f;
         g_a.gain = g;
+        float f = (volume_db + 30.0f) / 30.0f;
+        if (f < 0.0f) f = 0.0f;
+        if (f > 1.0f) f = 1.0f;
+        g_a.volume_frac = f;
     }
+}
+
+extern "C" void audio_set_volume_linear(float frac) {
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    g_a.volume_frac = frac;
+    if (frac <= 0.001f) {
+        g_a.gain = 0.0f;
+    } else {
+        float db = -30.0f + frac * 30.0f;
+        float g = powf(10.0f, db / 20.0f);
+        if (g > 1.0f) g = 1.0f;
+        g_a.gain = g;
+    }
+}
+
+extern "C" float audio_get_volume_linear(void) {
+    return g_a.volume_frac;
 }
 
 extern "C" int audio_is_playing_recent(void) {
     ULONGLONG last = g_a.last_pkt_ms;
     if (last == 0) return 0;
-    return (GetTickCount64() - last) < 250 ? 1 : 0;
+    return (GetTickCount64() - last) < 500 ? 1 : 0;
 }
 
 static void audio_drain_frames_locked(int is_music) {

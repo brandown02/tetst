@@ -305,9 +305,9 @@ static void resize_window_to_content(HWND hwnd, int content_w, int content_h, in
 
     int target_cw, target_ch;
     if (is_music) {
-        target_ch = (int)(work_h * 0.74);
-        if (target_ch < 580) target_ch = 580;
-        if (target_ch > 820) target_ch = 820;
+        target_ch = (int)(work_h * 0.72);
+        if (target_ch < 540) target_ch = 540;
+        if (target_ch > 780) target_ch = 780;
         target_cw = (int)lround((double)target_ch * ((double)content_w / (double)content_h));
     } else {
         int max_w = (int)(work_w * 0.85);
@@ -569,8 +569,12 @@ static void save_offset_from_ui(void) {
 static void handle_music_down(HWND hwnd, int mx, int my) {
     float vx = 0.0f, vy = 0.0f;
     if (!client_to_music_coords(mx, my, &vx, &vy)) return;
-    int act = music_ui_on_mouse_down(vx, vy);
-    if (act == MUSIC_ACT_SEEK || act == MUSIC_ACT_OFFSET_PILL) {
+    int vol_ch = 0;
+    int act = music_ui_on_mouse_down(vx, vy, &vol_ch);
+    if (vol_ch) {
+        audio_set_volume_linear(music_ui_get_volume_frac());
+    }
+    if (act == MUSIC_ACT_SEEK || act == MUSIC_ACT_OFFSET_PILL || act == MUSIC_ACT_VOLUME) {
         g_v.drag_active = 1;
         SetCapture(hwnd);
         refresh_music_frame_locked();
@@ -588,7 +592,8 @@ static void handle_music_up(HWND hwnd, int mx, int my) {
     client_to_music_coords(mx, my, &vx, &vy);
     int seek_ms = -1;
     int offset_changed = 0;
-    int act = music_ui_on_mouse_up(vx, vy, &seek_ms, &offset_changed);
+    int vol_pct = -1;
+    int act = music_ui_on_mouse_up(vx, vy, &seek_ms, &offset_changed, &vol_pct);
 
     if (act == MUSIC_ACT_PREV) {
         dacp_send_command_async("previtem");
@@ -603,6 +608,16 @@ static void handle_music_up(HWND hwnd, int mx, int my) {
         char cmd[96];
         snprintf(cmd, sizeof(cmd), "setproperty?dacp.playingtime=%d", seek_ms);
         dacp_send_command_async(cmd);
+        refresh_music_frame_locked();
+        d3d_render();
+        update_music_timer(hwnd);
+    } else if (act == MUSIC_ACT_VOLUME) {
+        audio_set_volume_linear(music_ui_get_volume_frac());
+        if (vol_pct >= 0) {
+            char cmd[96];
+            snprintf(cmd, sizeof(cmd), "setproperty?dmcp.volume=%d", vol_pct);
+            dacp_send_command_async(cmd);
+        }
         refresh_music_frame_locked();
         d3d_render();
         update_music_timer(hwnd);
@@ -807,7 +822,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int my = (int)(short)HIWORD(lp);
                 float vx = -1.0f, vy = -1.0f;
                 client_to_music_coords(mx, my, &vx, &vy);
-                int st = music_ui_on_mouse_move(vx, vy);
+                int vol_ch = 0;
+                int st = music_ui_on_mouse_move(vx, vy, &vol_ch);
+                if (vol_ch) {
+                    audio_set_volume_linear(music_ui_get_volume_frac());
+                }
                 g_v.hover_hand = (st == 2 || st == 3) ? 1 : 0;
                 if (st == 1 || st == 2) {
                     refresh_music_frame_locked();
@@ -872,8 +891,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 float vx = -1.0f, vy = -1.0f;
                 client_to_music_coords(pt.x, pt.y, &vx, &vy);
                 int offset_changed = 0;
-                music_ui_on_scroll(vx, vy, (int)(short)HIWORD(wp), &offset_changed);
+                int vol_pct = -1;
+                music_ui_on_scroll(vx, vy, (int)(short)HIWORD(wp), &offset_changed, &vol_pct);
                 if (offset_changed) save_offset_from_ui();
+                if (vol_pct >= 0) {
+                    audio_set_volume_linear(music_ui_get_volume_frac());
+                    char cmd[96];
+                    snprintf(cmd, sizeof(cmd), "setproperty?dmcp.volume=%d", vol_pct);
+                    dacp_send_command_async(cmd);
+                }
                 refresh_music_frame_locked();
                 d3d_render();
                 update_music_timer(hwnd);
@@ -1174,6 +1200,13 @@ extern "C" void video_on_music_progress(uint32_t start, uint32_t curr, uint32_t 
     music_ui_set_progress(start, curr, end);
     if (!g_v.hwnd) return;
     if (g_v.mode == MODE_MUSIC) {
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
+extern "C" void video_on_music_volume(float frac) {
+    music_ui_set_volume_frac(frac);
+    if (g_v.hwnd && g_v.mode == MODE_MUSIC) {
         PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
     }
 }
