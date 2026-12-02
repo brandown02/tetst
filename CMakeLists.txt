@@ -33,6 +33,12 @@ target_compile_definitions(AirPlayStage1 PRIVATE
     WIN32
     _WIN32_WINNT=0x0600
     NOMINMAX
+    LIBPLIST_STATIC
+)
+
+target_compile_options(AirPlayStage1 PRIVATE
+    ${OPENSSL_STATIC_CFLAGS_OTHER}
+    ${PLIST_STATIC_CFLAGS_OTHER}
 )
 
 target_link_directories(AirPlayStage1 PRIVATE
