@@ -55,10 +55,7 @@ static void on_video_process(void *cls, raop_ntp_t *ntp, h264_decode_struct *dat
     if (!data) return;
     g_video_frames++;
     if (g_video_frames == 1 || (g_video_frames % 30) == 0) {
-        printf("[VIDEO] Frame #%lu | %d bytes | pts=%llu\n",
-               g_video_frames,
-               data->data_len,
-               (unsigned long long)data->pts);
+        printf("[VIDEO] Frame #%lu | %d bytes\n", g_video_frames, data->data_len);
         fflush(stdout);
     }
 }
@@ -68,11 +65,10 @@ static void on_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
     if (!data) return;
     g_audio_packets++;
     if (g_audio_packets == 1 || (g_audio_packets % 60) == 0) {
-        printf("[AUDIO] Paquete #%lu | %d bytes | ct=%u | pts=%llu\n",
+        printf("[AUDIO] Paquete #%lu | %d bytes | ct=%u\n",
                g_audio_packets,
                data->data_len,
-               (unsigned)data->ct,
-               (unsigned long long)data->pts);
+               (unsigned)data->ct);
         fflush(stdout);
     }
 }
@@ -86,7 +82,6 @@ static void on_audio_volume(void *cls, float volume) {
 }
 
 static void get_hw_mac(char hw_addr[6]) {
-    /* MAC de respaldo estable si no se lee una fisica */
     unsigned char fallback[6] = { 0x02, 0x41, 0x49, 0x52, 0x50, 0x31 };
     memcpy(hw_addr, fallback, 6);
 
@@ -188,13 +183,14 @@ int main(int argc, char *argv[]) {
     raop_set_dnssd(raop, dnssd);
 
     unsigned short port = 7000;
-    if (raop_start_httpd(raop, &port) < 0) {
+    if (raop_start(raop, &port) < 0) {
         fprintf(stderr, "Error: no se pudo iniciar el servidor en puerto %u.\n", (unsigned)port);
-        dnssd_destroy(dnssd);
         raop_destroy(raop);
+        dnssd_destroy(dnssd);
         WSACleanup();
         return 1;
     }
+    raop_set_port(raop, port);
 
     dnssd_register_raop(dnssd, port);
     dnssd_register_airplay(dnssd, port);
@@ -212,9 +208,8 @@ int main(int argc, char *argv[]) {
     fflush(stdout);
     dnssd_unregister_raop(dnssd);
     dnssd_unregister_airplay(dnssd);
-    raop_stop_httpd(raop);
-    dnssd_destroy(dnssd);
     raop_destroy(raop);
+    dnssd_destroy(dnssd);
     WSACleanup();
     return 0;
 }
