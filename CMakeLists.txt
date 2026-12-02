@@ -18,6 +18,8 @@ file(GLOB UXPLAY_LLHTTP   "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/llhttp/*.c")
 
 add_executable(AirPlayStage2
     src/main.cpp
+    src/config.cpp
+    src/music_ui.cpp
     src/video_d3d11.cpp
     src/audio_wasapi.cpp
     src/mdns_shim.c
@@ -70,6 +72,7 @@ target_link_libraries(AirPlayStage2 PRIVATE
     dxgi
     d3dcompiler
     dwmapi
+    gdiplus
     ole32
     uuid
     winmm
