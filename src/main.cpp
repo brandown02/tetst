@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <type_traits>
 
 extern "C" {
 #include "raop.h"
@@ -24,13 +25,25 @@ static volatile LONG g_keep_running = 1;
 static unsigned long g_video_frames = 0;
 static unsigned long g_audio_packets = 0;
 
-/* Enlazador seguro de callbacks opcionales de UxPlay sin riesgo de desajuste de firma */
-template <typename... Args>
-static void noop_cb(Args...) {}
+/* Enlazador seguro para cualquier callback opcional (void, bool o cualquier retorno) */
+template <typename R, typename... Args>
+static R noop_cb(Args...) {
+    if constexpr (std::is_same_v<R, void>) {
+        return;
+    } else if constexpr (std::is_same_v<R, bool>) {
+        return true;
+    } else {
+        return R{};
+    }
+}
 
-template <typename... Args>
-static void bind_noop(void (*&slot)(Args...)) {
-    if (!slot) slot = &noop_cb<Args...>;
+template <typename R, typename... Args>
+static void bind_noop(R (*&slot)(Args...)) {
+    if (!slot) slot = &noop_cb<R, Args...>;
+}
+
+static intptr_t generic_fallback_cb(void) {
+    return 0;
 }
 
 #define DEF_OPTIONAL_BINDER(field) \
@@ -43,16 +56,21 @@ DEF_OPTIONAL_BINDER(conn_feedback)
 DEF_OPTIONAL_BINDER(conn_reset)
 DEF_OPTIONAL_BINDER(conn_teardown)
 DEF_OPTIONAL_BINDER(video_reset)
+DEF_OPTIONAL_BINDER(video_pause)
+DEF_OPTIONAL_BINDER(video_resume)
 DEF_OPTIONAL_BINDER(video_report_size)
 DEF_OPTIONAL_BINDER(video_set_codec)
 DEF_OPTIONAL_BINDER(audio_set_metadata)
 DEF_OPTIONAL_BINDER(audio_set_coverart)
 DEF_OPTIONAL_BINDER(audio_stop_coverart_rendering)
 DEF_OPTIONAL_BINDER(audio_set_progress)
+DEF_OPTIONAL_BINDER(audio_set_client_volume)
+DEF_OPTIONAL_BINDER(audio_get_format)
 DEF_OPTIONAL_BINDER(report_client_request)
 DEF_OPTIONAL_BINDER(display_pin)
+DEF_OPTIONAL_BINDER(register_client)
+DEF_OPTIONAL_BINDER(check_register)
 DEF_OPTIONAL_BINDER(export_dacp)
-DEF_OPTIONAL_BINDER(audio_get_format)
 
 static LONG WINAPI on_unhandled_crash(EXCEPTION_POINTERS *ep) {
     fprintf(stderr, "\n!!! [CRASH] Excepcion 0x%08lX en direccion %p !!!\n",
@@ -110,6 +128,10 @@ static void on_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
     (void)cls; (void)ntp;
     if (!data || !data->data || data->data_len <= 0) return;
     g_audio_packets++;
+    if (g_audio_packets == 1) {
+        printf("[AUDIO] Primer paquete recibido (%d bytes, ct=%u)\n", data->data_len, (unsigned)data->ct);
+        fflush(stdout);
+    }
     audio_feed_packet(data->data, data->data_len, data->ct);
 }
 
@@ -222,16 +244,36 @@ int main(int argc, char *argv[]) {
     try_bind_conn_reset(cbs, 0);
     try_bind_conn_teardown(cbs, 0);
     try_bind_video_reset(cbs, 0);
+    try_bind_video_pause(cbs, 0);
+    try_bind_video_resume(cbs, 0);
     try_bind_video_report_size(cbs, 0);
     try_bind_video_set_codec(cbs, 0);
     try_bind_audio_set_metadata(cbs, 0);
     try_bind_audio_set_coverart(cbs, 0);
     try_bind_audio_stop_coverart_rendering(cbs, 0);
     try_bind_audio_set_progress(cbs, 0);
+    try_bind_audio_set_client_volume(cbs, 0);
+    try_bind_audio_get_format(cbs, 0);
     try_bind_report_client_request(cbs, 0);
     try_bind_display_pin(cbs, 0);
+    try_bind_register_client(cbs, 0);
+    try_bind_check_register(cbs, 0);
     try_bind_export_dacp(cbs, 0);
-    try_bind_audio_get_format(cbs, 0);
+
+    /* Seguro final: si UxPlay tiene algun callback extra no listado, evita salto a 0x0 */
+    uintptr_t *slots = reinterpret_cast<uintptr_t *>(&cbs);
+    size_t num_slots = sizeof(cbs) / sizeof(uintptr_t);
+    int patched = 0;
+    for (size_t i = 1; i < num_slots; i++) {
+        if (slots[i] == 0) {
+            slots[i] = reinterpret_cast<uintptr_t>(&generic_fallback_cb);
+            patched++;
+        }
+    }
+    if (patched > 0) {
+        printf("[UxPlay] %d callback(s) adicional(es) protegidos con fallback.\n", patched);
+        fflush(stdout);
+    }
 
     raop_t *raop = raop_init(&cbs);
     if (!raop) {
