@@ -441,7 +441,7 @@ static DWORD WINAPI ui_thread_proc(LPVOID arg) {
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"AirPlayD3D11Window";
     RegisterClassExW(&wc);
