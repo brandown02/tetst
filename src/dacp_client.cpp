@@ -106,9 +106,29 @@ static DWORD WINAPI dacp_worker(LPVOID param) {
         }
     }
 
-    printf("[DACP] Comando '%s' -> %s\n", arg->cmd, sent ? "OK" : "Sin respuesta DACP del iPhone");
+printf("[DACP] Comando '%s' -> %s\n", arg->cmd, sent ? "OK" : "Sin respuesta DACP del iPhone");
     fflush(stdout);
     free(arg);
+    return 0;
+}
+
+static DWORD WINAPI dacp_preresolve_worker(LPVOID param) {
+    char *id = (char *)param;
+    if (!id) return 0;
+
+    char ip[64] = {0};
+    uint16_t port = 0;
+    if (mdns_resolve_dacp(id, ip, sizeof(ip), &port)) {
+        if (g_d.lock_ready) {
+            EnterCriticalSection(&g_d.lock);
+            if (strcmp(g_d.dacp_id, id) == 0) {
+                snprintf(g_d.cached_ip, sizeof(g_d.cached_ip), "%s", ip);
+                g_d.cached_port = port;
+            }
+            LeaveCriticalSection(&g_d.lock);
+        }
+    }
+    free(id);
     return 0;
 }
 
@@ -120,16 +140,28 @@ extern "C" void dacp_init(void) {
 
 extern "C" void dacp_set_credentials(const char *active_remote, const char *dacp_id) {
     if (!g_d.lock_ready) return;
+    int need_resolve = 0;
     EnterCriticalSection(&g_d.lock);
     if (active_remote) snprintf(g_d.active_remote, sizeof(g_d.active_remote), "%s", active_remote);
-    if (dacp_id) {
-        if (strcmp(g_d.dacp_id, dacp_id) != 0) {
+    if (dacp_id && dacp_id[0] != '\0') {
+        if (strcmp(g_d.dacp_id, dacp_id) != 0 || g_d.cached_port == 0) {
             snprintf(g_d.dacp_id, sizeof(g_d.dacp_id), "%s", dacp_id);
             g_d.cached_ip[0] = '\0';
             g_d.cached_port = 0;
+            need_resolve = 1;
         }
     }
     LeaveCriticalSection(&g_d.lock);
+
+    if (need_resolve) {
+        char *copy = (char *)calloc(1, 64);
+        if (copy) {
+            snprintf(copy, 64, "%s", dacp_id);
+            HANDLE th = CreateThread(NULL, 0, dacp_preresolve_worker, copy, 0, NULL);
+            if (th) CloseHandle(th);
+            else free(copy);
+        }
+    }
 }
 
 extern "C" void dacp_clear(void) {

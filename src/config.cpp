@@ -34,8 +34,9 @@ extern "C" void config_defaults(AirPlayConfig *cfg) {
     cfg->height = 0;
     cfg->fps = 60;
     cfg->vsync = 0;
-    cfg->audio_buffer_ms = 60;
+    cfg->audio_buffer_ms = 100;
     cfg->lock_aspect = 1;
+    cfg->lyrics_offset_ms = 1250;
 }
 
 extern "C" void config_init_path(const char *custom_path, char *out_path, int out_cap) {
@@ -70,6 +71,8 @@ static void clamp_config(AirPlayConfig *cfg) {
     if (cfg->audio_buffer_ms < 25) cfg->audio_buffer_ms = 25;
     if (cfg->audio_buffer_ms > 250) cfg->audio_buffer_ms = 250;
     cfg->lock_aspect = cfg->lock_aspect ? 1 : 0;
+    if (cfg->lyrics_offset_ms < -5000) cfg->lyrics_offset_ms = -5000;
+    if (cfg->lyrics_offset_ms > 5000) cfg->lyrics_offset_ms = 5000;
 }
 
 static int parse_config_file(const char *path, AirPlayConfig *cfg) {
@@ -102,6 +105,8 @@ static int parse_config_file(const char *path, AirPlayConfig *cfg) {
             cfg->audio_buffer_ms = atoi(val);
         } else if (strcmp(key, "lock_aspect") == 0) {
             cfg->lock_aspect = atoi(val);
+        } else if (strcmp(key, "lyrics_offset_ms") == 0) {
+            cfg->lyrics_offset_ms = atoi(val);
         }
     }
     fclose(f);
@@ -120,15 +125,16 @@ extern "C" int config_save(const char *path, const AirPlayConfig *cfg) {
         "# preset: low (720p), balanced (1080p), high (1440p), ultra (4K)\r\n"
         "# width/height: deja en 0 para usar el preset, o pone valores manuales\r\n"
         "# Cambios de preset/width/height/fps se aplican al reconectar Duplicar pantalla\r\n"
-        "# Cambios de vsync/audio_buffer_ms/lock_aspect se aplican al instante\r\n"
+        "# Cambios de vsync/audio_buffer_ms/lock_aspect/lyrics_offset_ms se aplican al instante\r\n"
         "preset=%s\r\n"
         "width=%d\r\n"
         "height=%d\r\n"
         "fps=%d\r\n"
         "vsync=%d\r\n"
         "audio_buffer_ms=%d\r\n"
-        "lock_aspect=%d\r\n",
-        c.preset, c.width, c.height, c.fps, c.vsync, c.audio_buffer_ms, c.lock_aspect
+        "lock_aspect=%d\r\n"
+        "lyrics_offset_ms=%d\r\n",
+        c.preset, c.width, c.height, c.fps, c.vsync, c.audio_buffer_ms, c.lock_aspect, c.lyrics_offset_ms
     );
     fclose(f);
     get_file_mtime(path, &g_last_mtime);

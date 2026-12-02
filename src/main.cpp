@@ -24,6 +24,7 @@ extern "C" {
 #include "audio_wasapi.h"
 
 static volatile LONG g_keep_running = 1;
+static volatile LONG g_audio_paused_ui = 0;
 static unsigned long g_video_frames = 0;
 static unsigned long g_audio_packets = 0;
 static raop_t *g_raop = NULL;
@@ -166,6 +167,25 @@ static auto bind_export_dacp(T &o, int) -> decltype(o.export_dacp = &on_export_d
 template <typename T>
 static void bind_export_dacp(T &, long) {}
 
+template <typename... Args>
+static void on_video_reset_flush(void *cls, Args...) {
+    (void)cls;
+    video_flush_decoder();
+}
+
+template <typename... Args>
+static void bind_video_reset_impl(void (*&slot)(void *, Args...)) {
+    slot = &on_video_reset_flush<Args...>;
+}
+
+template <typename T>
+static auto try_bind_video_reset_flush(T &o, int) -> decltype(bind_video_reset_impl(o.video_reset), void()) {
+    bind_video_reset_impl(o.video_reset);
+}
+
+template <typename T>
+static void try_bind_video_reset_flush(T &, long) {}
+
 template <typename R, typename... Args>
 static R noop_cb(Args...) {
     if constexpr (std::is_same_v<R, void>) {
@@ -236,6 +256,7 @@ static void on_conn_init(void *cls) {
     (void)cls;
     g_video_frames = 0;
     g_audio_packets = 0;
+    InterlockedExchange(&g_audio_paused_ui, 0);
     printf("\n>>> [CONEXION] Dispositivo AirPlay conectado! <<<\n");
     fflush(stdout);
 }
@@ -245,6 +266,7 @@ static void on_conn_destroy(void *cls) {
     printf("\n<<< [CONEXION] Dispositivo desconectado (frames=%lu, audio=%lu) >>>\n",
            g_video_frames, g_audio_packets);
     fflush(stdout);
+    InterlockedExchange(&g_audio_paused_ui, 0);
     dacp_clear();
     video_on_disconnect();
     audio_flush_buffer();
@@ -272,12 +294,17 @@ static void on_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
     if (g_video_frames == 0 && g_audio_packets == 15) {
         video_notify_audio_active();
     }
+    if (InterlockedCompareExchange(&g_audio_paused_ui, 0, 1) == 1) {
+        video_on_music_resumed();
+    }
     audio_feed_packet(data->data, data->data_len, data->ct);
 }
 
 static void on_audio_flush(void *cls) {
     (void)cls;
     audio_flush_buffer();
+    InterlockedExchange(&g_audio_paused_ui, 1);
+    video_on_music_paused();
 }
 
 static void on_video_flush(void *cls) {
@@ -406,6 +433,7 @@ int main(int argc, char *argv[]) {
     try_bind_conn_feedback(cbs, 0);
     try_bind_conn_reset(cbs, 0);
     try_bind_conn_teardown(cbs, 0);
+    try_bind_video_reset_flush(cbs, 0);
     try_bind_video_reset(cbs, 0);
     try_bind_video_pause(cbs, 0);
     try_bind_video_resume(cbs, 0);

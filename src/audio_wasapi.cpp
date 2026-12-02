@@ -54,6 +54,7 @@ struct AudioState {
 
     volatile LONG mirroring_latency_ms;
     volatile ULONGLONG last_pkt_ms;
+    volatile LONG flush_req;
 
     volatile LONG running;
     HANDLE play_thread;
@@ -64,6 +65,7 @@ static AudioState g_a;
 
 static size_t target_max_bytes_locked(void) {
     int ms = g_a.music_mode ? 1200 : (int)g_a.mirroring_latency_ms;
+    if (!g_a.music_mode && ms < 100) ms = 100;
     if (ms < 30) ms = 30;
     if (ms > 2000) ms = 2000;
     size_t b = (size_t)ms * BYTES_PER_MS;
@@ -73,8 +75,8 @@ static size_t target_max_bytes_locked(void) {
 }
 
 static size_t target_prebuffer_bytes_locked(void) {
-    /* En musica (ALAC) juntamos 240 ms antes de arrancar para absorber rafagas de Wi-Fi */
-    int ms = g_a.music_mode ? 240 : 20;
+    /* Musica (ALAC): 240 ms para absorber Wi-Fi; Espejo (AAC-ELD): 30 ms baja latencia */
+    int ms = g_a.music_mode ? 240 : 30;
     size_t b = (size_t)ms * BYTES_PER_MS;
     return (b + 3) & ~(size_t)3;
 }
@@ -132,10 +134,9 @@ static void ring_push(const uint8_t *pcm, size_t bytes, int is_music) {
     LeaveCriticalSection(&g_a.ring_lock);
 }
 
-static size_t ring_pop(uint8_t *out, size_t want) {
+static size_t ring_available_bytes(void) {
     EnterCriticalSection(&g_a.ring_lock);
     if (g_a.prebuffering) {
-        /* Si dejaron de llegar paquetes (final de pista), vaciar lo que quedo en vez de trabarlo */
         ULONGLONG age = GetTickCount64() - g_a.last_pkt_ms;
         if (g_a.r_used == 0 || age < 180) {
             LeaveCriticalSection(&g_a.ring_lock);
@@ -143,7 +144,13 @@ static size_t ring_pop(uint8_t *out, size_t want) {
         }
         g_a.prebuffering = 0;
     }
+    size_t avail = g_a.r_used & ~(size_t)3;
+    LeaveCriticalSection(&g_a.ring_lock);
+    return avail;
+}
 
+static size_t ring_pop(uint8_t *out, size_t want) {
+    EnterCriticalSection(&g_a.ring_lock);
     size_t take = (g_a.r_used < want) ? g_a.r_used : want;
     take &= ~(size_t)3;
     if (take > 0) {
@@ -288,6 +295,14 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     if (FAILED(hr)) goto cleanup;
 
     while (g_a.running) {
+        if (InterlockedExchange(&g_a.flush_req, 0) != 0) {
+            client->Stop();
+            client->Reset();
+            client->Start();
+            Sleep(4);
+            continue;
+        }
+
         UINT32 padding = 0;
         if (FAILED(client->GetCurrentPadding(&padding))) {
             Sleep(8);
@@ -295,23 +310,25 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
         }
         UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
         if (avail > 0) {
-            BYTE *dst = NULL;
-            if (SUCCEEDED(render->GetBuffer(avail, &dst)) && dst) {
-                size_t want_bytes = (size_t)avail * 4;
-                size_t got = ring_pop(dst, want_bytes);
-                if (got < want_bytes) {
-                    /* Suavizar final en caso de corte para evitar chasquidos */
-                    if (got >= 128) {
-                        int16_t *s = (int16_t *)(dst + got - 128);
-                        for (int i = 0; i < 32; i++) {
-                            float k = (float)(31 - i) / 32.0f;
-                            s[i * 2]     = (int16_t)(s[i * 2] * k);
-                            s[i * 2 + 1] = (int16_t)(s[i * 2 + 1] * k);
-                        }
+            UINT32 ring_frames = (UINT32)(ring_available_bytes() / 4);
+            if (ring_frames > 0) {
+                UINT32 take_frames = (avail < ring_frames) ? avail : ring_frames;
+                BYTE *dst = NULL;
+                if (SUCCEEDED(render->GetBuffer(take_frames, &dst)) && dst) {
+                    size_t want_bytes = (size_t)take_frames * 4;
+                    size_t got = ring_pop(dst, want_bytes);
+                    if (got < want_bytes) {
+                        memset(dst + got, 0, want_bytes - got);
                     }
-                    memset(dst + got, 0, want_bytes - got);
+                    render->ReleaseBuffer(take_frames, 0);
                 }
-                render->ReleaseBuffer(avail, 0);
+            } else if (padding < 441) {
+                UINT32 sil = (avail < 220) ? avail : 220;
+                BYTE *dst = NULL;
+                if (SUCCEEDED(render->GetBuffer(sil, &dst)) && dst) {
+                    memset(dst, 0, (size_t)sil * 4);
+                    render->ReleaseBuffer(sil, 0);
+                }
             }
         }
         Sleep(4);
@@ -367,7 +384,68 @@ extern "C" void audio_set_volume_db(float volume_db) {
 extern "C" int audio_is_playing_recent(void) {
     ULONGLONG last = g_a.last_pkt_ms;
     if (last == 0) return 0;
-    return (GetTickCount64() - last) < 750 ? 1 : 0;
+    return (GetTickCount64() - last) < 250 ? 1 : 0;
+}
+
+static void audio_drain_frames_locked(int is_music) {
+    while (avcodec_receive_frame(g_a.codec_ctx, g_a.av_frame) == 0) {
+        int in_rate = g_a.av_frame->sample_rate > 0 ? g_a.av_frame->sample_rate : 44100;
+        int in_fmt  = g_a.av_frame->format;
+        int in_ch   = g_a.av_frame->ch_layout.nb_channels > 0 ? g_a.av_frame->ch_layout.nb_channels : 2;
+
+        if (!g_a.swr_ctx || g_a.swr_in_rate != in_rate || g_a.swr_in_fmt != in_fmt || g_a.swr_in_ch != in_ch) {
+            if (g_a.swr_ctx) swr_free(&g_a.swr_ctx);
+            AVChannelLayout out_layout;
+            AVChannelLayout in_layout;
+            av_channel_layout_default(&out_layout, 2);
+            if (g_a.av_frame->ch_layout.nb_channels > 0) {
+                av_channel_layout_copy(&in_layout, &g_a.av_frame->ch_layout);
+            } else {
+                av_channel_layout_default(&in_layout, 2);
+            }
+
+            if (swr_alloc_set_opts2(
+                    &g_a.swr_ctx,
+                    &out_layout, AV_SAMPLE_FMT_S16, 44100,
+                    &in_layout, (AVSampleFormat)in_fmt, in_rate,
+                    0, NULL) == 0 && swr_init(g_a.swr_ctx) == 0) {
+                g_a.swr_in_rate = in_rate;
+                g_a.swr_in_fmt  = in_fmt;
+                g_a.swr_in_ch   = in_ch;
+            } else if (g_a.swr_ctx) {
+                swr_free(&g_a.swr_ctx);
+            }
+            av_channel_layout_uninit(&out_layout);
+            av_channel_layout_uninit(&in_layout);
+        }
+
+        if (g_a.swr_ctx) {
+            int max_out = (int)av_rescale_rnd(
+                swr_get_delay(g_a.swr_ctx, in_rate) + g_a.av_frame->nb_samples,
+                44100, in_rate, AV_ROUND_UP
+            );
+            if (max_out > 0 && max_out <= 16384) {
+                int16_t pcm_buf[16384 * 2];
+                uint8_t *out_planes[1] = { (uint8_t *)pcm_buf };
+                int converted = swr_convert(
+                    g_a.swr_ctx,
+                    out_planes, max_out,
+                    (const uint8_t **)g_a.av_frame->extended_data,
+                    g_a.av_frame->nb_samples
+                );
+                if (converted > 0) {
+                    float gain = g_a.gain;
+                    int total_samples = converted * 2;
+                    if (gain < 0.999f) {
+                        for (int i = 0; i < total_samples; i++) {
+                            pcm_buf[i] = (int16_t)(pcm_buf[i] * gain);
+                        }
+                    }
+                    ring_push((const uint8_t *)pcm_buf, (size_t)converted * 4, is_music);
+                }
+            }
+        }
+    }
 }
 
 extern "C" void audio_feed_packet(const uint8_t *data, int len, unsigned char ct) {
@@ -392,65 +470,13 @@ extern "C" void audio_feed_packet(const uint8_t *data, int len, unsigned char ct
 
     if (g_a.codec_ctx && av_new_packet(g_a.av_pkt, len) == 0) {
         memcpy(g_a.av_pkt->data, data, (size_t)len);
-        if (avcodec_send_packet(g_a.codec_ctx, g_a.av_pkt) == 0) {
-            while (avcodec_receive_frame(g_a.codec_ctx, g_a.av_frame) == 0) {
-                int in_rate = g_a.av_frame->sample_rate > 0 ? g_a.av_frame->sample_rate : 44100;
-                int in_fmt  = g_a.av_frame->format;
-                int in_ch   = g_a.av_frame->ch_layout.nb_channels > 0 ? g_a.av_frame->ch_layout.nb_channels : 2;
-
-                if (!g_a.swr_ctx || g_a.swr_in_rate != in_rate || g_a.swr_in_fmt != in_fmt || g_a.swr_in_ch != in_ch) {
-                    if (g_a.swr_ctx) swr_free(&g_a.swr_ctx);
-                    AVChannelLayout out_layout;
-                    AVChannelLayout in_layout;
-                    av_channel_layout_default(&out_layout, 2);
-                    if (g_a.av_frame->ch_layout.nb_channels > 0) {
-                        av_channel_layout_copy(&in_layout, &g_a.av_frame->ch_layout);
-                    } else {
-                        av_channel_layout_default(&in_layout, 2);
-                    }
-
-                    if (swr_alloc_set_opts2(
-                            &g_a.swr_ctx,
-                            &out_layout, AV_SAMPLE_FMT_S16, 44100,
-                            &in_layout, (AVSampleFormat)in_fmt, in_rate,
-                            0, NULL) == 0 && swr_init(g_a.swr_ctx) == 0) {
-                        g_a.swr_in_rate = in_rate;
-                        g_a.swr_in_fmt  = in_fmt;
-                        g_a.swr_in_ch   = in_ch;
-                    } else if (g_a.swr_ctx) {
-                        swr_free(&g_a.swr_ctx);
-                    }
-                    av_channel_layout_uninit(&out_layout);
-                    av_channel_layout_uninit(&in_layout);
-                }
-
-                if (g_a.swr_ctx) {
-                    int max_out = (int)av_rescale_rnd(
-                        swr_get_delay(g_a.swr_ctx, in_rate) + g_a.av_frame->nb_samples,
-                        44100, in_rate, AV_ROUND_UP
-                    );
-                    if (max_out > 0 && max_out <= 16384) {
-                        int16_t pcm_buf[16384 * 2];
-                        uint8_t *out_planes[1] = { (uint8_t *)pcm_buf };
-                        int converted = swr_convert(
-                            g_a.swr_ctx,
-                            out_planes, max_out,
-                            (const uint8_t **)g_a.av_frame->extended_data,
-                            g_a.av_frame->nb_samples
-                        );
-                        if (converted > 0) {
-                            float gain = g_a.gain;
-                            int total_samples = converted * 2;
-                            if (gain < 0.999f) {
-                                for (int i = 0; i < total_samples; i++) {
-                                    pcm_buf[i] = (int16_t)(pcm_buf[i] * gain);
-                                }
-                            }
-                            ring_push((const uint8_t *)pcm_buf, (size_t)converted * 4, is_music);
-                        }
-                    }
-                }
-            }
+        int ret = avcodec_send_packet(g_a.codec_ctx, g_a.av_pkt);
+        if (ret == AVERROR(EAGAIN)) {
+            audio_drain_frames_locked(is_music);
+            ret = avcodec_send_packet(g_a.codec_ctx, g_a.av_pkt);
+        }
+        if (ret == 0) {
+            audio_drain_frames_locked(is_music);
         }
         av_packet_unref(g_a.av_pkt);
     }
@@ -459,6 +485,7 @@ extern "C" void audio_feed_packet(const uint8_t *data, int len, unsigned char ct
 
 extern "C" void audio_flush_buffer(void) {
     if (!g_a.locks_ready) return;
+    g_a.last_pkt_ms = 0;
     EnterCriticalSection(&g_a.ring_lock);
     ring_clear_locked();
     LeaveCriticalSection(&g_a.ring_lock);
@@ -466,6 +493,8 @@ extern "C" void audio_flush_buffer(void) {
     EnterCriticalSection(&g_a.dec_lock);
     if (g_a.codec_ctx) avcodec_flush_buffers(g_a.codec_ctx);
     LeaveCriticalSection(&g_a.dec_lock);
+
+    InterlockedExchange(&g_a.flush_req, 1);
 }
 
 extern "C" void audio_destroy(void) {

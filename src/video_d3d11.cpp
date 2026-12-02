@@ -92,7 +92,9 @@ struct VideoState {
     int bgra_h;
     int bgra_stride;
     int frame_dirty;
+    volatile LONG frame_msg_pending;
     volatile LONG mode;
+    UINT music_timer_ms;
 
     AirPlayConfig cfg;
     char cfg_path[MAX_PATH];
@@ -553,6 +555,9 @@ static int handle_music_click(int mx, int my) {
         dacp_send_command_async("previtem");
         return 1;
     } else if (act == MUSIC_ACT_PLAYPAUSE) {
+        music_ui_toggle_play_optimistic();
+        refresh_music_frame_locked();
+        d3d_render();
         dacp_send_command_async("playpause");
         return 1;
     } else if (act == MUSIC_ACT_NEXT) {
@@ -561,6 +566,11 @@ static int handle_music_click(int mx, int my) {
     } else if (act == MUSIC_ACT_LYRICS || act == MUSIC_ACT_QUEUE) {
         refresh_music_frame_locked();
         d3d_render();
+        UINT want = (UINT)music_ui_recommended_tick_ms();
+        if (g_v.hwnd && g_v.music_timer_ms != want) {
+            g_v.music_timer_ms = want;
+            SetTimer(g_v.hwnd, TIMER_MUSIC_TICK, want, NULL);
+        }
         return 1;
     }
     return 0;
@@ -665,8 +675,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_APP_NEW_FRAME:
+            InterlockedExchange(&g_v.frame_msg_pending, 0);
             if (g_v.mode == MODE_VIDEO) {
                 KillTimer(hwnd, TIMER_MUSIC_TICK);
+                g_v.music_timer_ms = 0;
                 g_v.hover_hand = 0;
             }
             d3d_render();
@@ -674,23 +686,33 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_MUSIC_REDRAW:
             if (g_v.mode == MODE_MUSIC) {
-                music_ui_set_playing_state(audio_is_playing_recent());
+                music_ui_set_playing_state(audio_is_playing_recent(), 0);
                 refresh_music_frame_locked();
                 d3d_render();
-                SetTimer(hwnd, TIMER_MUSIC_TICK, 300, NULL);
+                UINT want = (UINT)music_ui_recommended_tick_ms();
+                if (g_v.music_timer_ms != want) {
+                    g_v.music_timer_ms = want;
+                    SetTimer(hwnd, TIMER_MUSIC_TICK, want, NULL);
+                }
             }
             return 0;
 
         case WM_TIMER:
             if (wp == TIMER_MUSIC_TICK && g_v.mode == MODE_MUSIC && IsWindowVisible(hwnd)) {
-                music_ui_set_playing_state(audio_is_playing_recent());
+                music_ui_set_playing_state(audio_is_playing_recent(), 0);
                 refresh_music_frame_locked();
                 d3d_render();
+                UINT want = (UINT)music_ui_recommended_tick_ms();
+                if (g_v.music_timer_ms != want) {
+                    g_v.music_timer_ms = want;
+                    SetTimer(hwnd, TIMER_MUSIC_TICK, want, NULL);
+                }
             }
             return 0;
 
         case WM_APP_HIDE:
             KillTimer(hwnd, TIMER_MUSIC_TICK);
+            g_v.music_timer_ms = 0;
             g_v.hover_hand = 0;
             if (g_v.is_fullscreen) toggle_fullscreen(hwnd);
             ShowWindow(hwnd, SW_HIDE);
@@ -793,6 +815,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 toggle_fullscreen(hwnd);
             } else if (g_v.mode == MODE_MUSIC) {
                 if (wp == VK_SPACE) {
+                    music_ui_toggle_play_optimistic();
+                    refresh_music_frame_locked();
+                    d3d_render();
                     dacp_send_command_async("playpause");
                 } else if (wp == VK_LEFT) {
                     dacp_send_command_async("previtem");
@@ -802,6 +827,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     music_ui_toggle_lyrics();
                     refresh_music_frame_locked();
                     d3d_render();
+                    UINT want = (UINT)music_ui_recommended_tick_ms();
+                    g_v.music_timer_ms = want;
+                    SetTimer(hwnd, TIMER_MUSIC_TICK, want, NULL);
                 } else if (wp == 'Q') {
                     music_ui_toggle_queue();
                     refresh_music_frame_locked();
@@ -812,6 +840,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_CLOSE:
             KillTimer(hwnd, TIMER_MUSIC_TICK);
+            g_v.music_timer_ms = 0;
             if (g_v.is_fullscreen) toggle_fullscreen(hwnd);
             ShowWindow(hwnd, SW_HIDE);
             return 0;
@@ -903,6 +932,7 @@ extern "C" int video_init(const char *window_title, const char *cfg_path, const 
     av_log_set_level(AV_LOG_ERROR);
     snprintf(g_v.title, sizeof(g_v.title), "%s", window_title ? window_title : "AirPlay");
     music_ui_init(g_v.title, on_music_redraw_from_lyrics);
+    music_ui_set_lyrics_offset_ms(g_v.cfg.lyrics_offset_ms);
 
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!codec) {
@@ -913,6 +943,7 @@ extern "C" int video_init(const char *window_title, const char *cfg_path, const 
     g_v.codec_ctx = avcodec_alloc_context3(codec);
     if (!g_v.codec_ctx) return -1;
     g_v.codec_ctx->thread_count = 4;
+    g_v.codec_ctx->thread_type = FF_THREAD_SLICE;
     g_v.codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     g_v.codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
 
@@ -936,6 +967,73 @@ extern "C" int video_init(const char *window_title, const char *cfg_path, const 
 extern "C" void video_apply_config(const AirPlayConfig *cfg) {
     if (!cfg) return;
     g_v.cfg = *cfg;
+    music_ui_set_lyrics_offset_ms(g_v.cfg.lyrics_offset_ms);
+}
+
+static void video_drain_frames_locked(void) {
+    while (avcodec_receive_frame(g_v.codec_ctx, g_v.av_frame) == 0) {
+        int w = g_v.av_frame->width;
+        int h = g_v.av_frame->height;
+        if (w <= 0 || h <= 0) continue;
+
+        AVPixelFormat src_fmt = (AVPixelFormat)g_v.av_frame->format;
+        int src_range = (g_v.av_frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+        if (src_fmt == AV_PIX_FMT_YUVJ420P) { src_fmt = AV_PIX_FMT_YUV420P; src_range = 1; }
+        else if (src_fmt == AV_PIX_FMT_YUVJ422P) { src_fmt = AV_PIX_FMT_YUV422P; src_range = 1; }
+        else if (src_fmt == AV_PIX_FMT_YUVJ444P) { src_fmt = AV_PIX_FMT_YUV444P; src_range = 1; }
+
+        int cs = SWS_CS_ITU709;
+        if (g_v.av_frame->colorspace == AVCOL_SPC_BT470BG ||
+            g_v.av_frame->colorspace == AVCOL_SPC_SMPTE170M) {
+            cs = SWS_CS_ITU601;
+        }
+
+        if (!g_v.sws_ctx || g_v.sws_w != w || g_v.sws_h != h ||
+            g_v.sws_fmt != (int)src_fmt || g_v.sws_range != src_range || g_v.sws_cs != cs) {
+            g_v.sws_ctx = sws_getCachedContext(
+                g_v.sws_ctx,
+                w, h, src_fmt,
+                w, h, AV_PIX_FMT_BGRA,
+                SWS_FAST_BILINEAR, NULL, NULL, NULL
+            );
+            if (g_v.sws_ctx) {
+                const int *inv_table = sws_getCoefficients(cs);
+                const int *dst_table = sws_getCoefficients(SWS_CS_ITU709);
+                sws_setColorspaceDetails(g_v.sws_ctx, inv_table, src_range, dst_table, 1, 0, 1 << 16, 1 << 16);
+                g_v.sws_w = w;
+                g_v.sws_h = h;
+                g_v.sws_fmt = (int)src_fmt;
+                g_v.sws_range = src_range;
+                g_v.sws_cs = cs;
+            }
+        }
+        if (!g_v.sws_ctx) continue;
+
+        EnterCriticalSection(&g_v.frame_lock);
+        if (w != g_v.bgra_w || h != g_v.bgra_h || !g_v.bgra_buf) {
+            free(g_v.bgra_buf);
+            g_v.bgra_stride = w * 4;
+            g_v.bgra_buf = (uint8_t *)malloc((size_t)g_v.bgra_stride * (size_t)h);
+            g_v.bgra_w = w;
+            g_v.bgra_h = h;
+        }
+        if (g_v.bgra_buf) {
+            uint8_t *dst_planes[1] = { g_v.bgra_buf };
+            int dst_lines[1] = { g_v.bgra_stride };
+            sws_scale(
+                g_v.sws_ctx,
+                g_v.av_frame->data, g_v.av_frame->linesize,
+                0, h,
+                dst_planes, dst_lines
+            );
+            g_v.frame_dirty = 1;
+        }
+        LeaveCriticalSection(&g_v.frame_lock);
+
+        if (InterlockedCompareExchange(&g_v.frame_msg_pending, 1, 0) == 0) {
+            PostMessageW(g_v.hwnd, WM_APP_NEW_FRAME, 0, 0);
+        }
+    }
 }
 
 extern "C" void video_feed_h264(const uint8_t *data, int len) {
@@ -945,68 +1043,13 @@ extern "C" void video_feed_h264(const uint8_t *data, int len) {
     EnterCriticalSection(&g_v.dec_lock);
     if (av_new_packet(g_v.av_pkt, len) == 0) {
         memcpy(g_v.av_pkt->data, data, (size_t)len);
-        if (avcodec_send_packet(g_v.codec_ctx, g_v.av_pkt) == 0) {
-            while (avcodec_receive_frame(g_v.codec_ctx, g_v.av_frame) == 0) {
-                int w = g_v.av_frame->width;
-                int h = g_v.av_frame->height;
-                if (w <= 0 || h <= 0) continue;
-
-                AVPixelFormat src_fmt = (AVPixelFormat)g_v.av_frame->format;
-                int src_range = (g_v.av_frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-                if (src_fmt == AV_PIX_FMT_YUVJ420P) { src_fmt = AV_PIX_FMT_YUV420P; src_range = 1; }
-                else if (src_fmt == AV_PIX_FMT_YUVJ422P) { src_fmt = AV_PIX_FMT_YUV422P; src_range = 1; }
-                else if (src_fmt == AV_PIX_FMT_YUVJ444P) { src_fmt = AV_PIX_FMT_YUV444P; src_range = 1; }
-
-                int cs = SWS_CS_ITU709;
-                if (g_v.av_frame->colorspace == AVCOL_SPC_BT470BG ||
-                    g_v.av_frame->colorspace == AVCOL_SPC_SMPTE170M) {
-                    cs = SWS_CS_ITU601;
-                }
-
-                if (!g_v.sws_ctx || g_v.sws_w != w || g_v.sws_h != h ||
-                    g_v.sws_fmt != (int)src_fmt || g_v.sws_range != src_range || g_v.sws_cs != cs) {
-                    g_v.sws_ctx = sws_getCachedContext(
-                        g_v.sws_ctx,
-                        w, h, src_fmt,
-                        w, h, AV_PIX_FMT_BGRA,
-                        SWS_BICUBIC | SWS_ACCURATE_RND, NULL, NULL, NULL
-                    );
-                    if (g_v.sws_ctx) {
-                        const int *inv_table = sws_getCoefficients(cs);
-                        const int *dst_table = sws_getCoefficients(SWS_CS_ITU709);
-                        sws_setColorspaceDetails(g_v.sws_ctx, inv_table, src_range, dst_table, 1, 0, 1 << 16, 1 << 16);
-                        g_v.sws_w = w;
-                        g_v.sws_h = h;
-                        g_v.sws_fmt = (int)src_fmt;
-                        g_v.sws_range = src_range;
-                        g_v.sws_cs = cs;
-                    }
-                }
-                if (!g_v.sws_ctx) continue;
-
-                EnterCriticalSection(&g_v.frame_lock);
-                if (w != g_v.bgra_w || h != g_v.bgra_h || !g_v.bgra_buf) {
-                    free(g_v.bgra_buf);
-                    g_v.bgra_stride = w * 4;
-                    g_v.bgra_buf = (uint8_t *)malloc((size_t)g_v.bgra_stride * (size_t)h);
-                    g_v.bgra_w = w;
-                    g_v.bgra_h = h;
-                }
-                if (g_v.bgra_buf) {
-                    uint8_t *dst_planes[1] = { g_v.bgra_buf };
-                    int dst_lines[1] = { g_v.bgra_stride };
-                    sws_scale(
-                        g_v.sws_ctx,
-                        g_v.av_frame->data, g_v.av_frame->linesize,
-                        0, h,
-                        dst_planes, dst_lines
-                    );
-                    g_v.frame_dirty = 1;
-                }
-                LeaveCriticalSection(&g_v.frame_lock);
-
-                PostMessageW(g_v.hwnd, WM_APP_NEW_FRAME, 0, 0);
-            }
+        int ret = avcodec_send_packet(g_v.codec_ctx, g_v.av_pkt);
+        if (ret == AVERROR(EAGAIN)) {
+            video_drain_frames_locked();
+            ret = avcodec_send_packet(g_v.codec_ctx, g_v.av_pkt);
+        }
+        if (ret == 0) {
+            video_drain_frames_locked();
         }
         av_packet_unref(g_v.av_pkt);
     }
@@ -1043,6 +1086,20 @@ extern "C" void video_on_music_progress(uint32_t start, uint32_t curr, uint32_t 
     music_ui_set_progress(start, curr, end);
     if (!g_v.hwnd) return;
     if (g_v.mode == MODE_MUSIC) {
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
+extern "C" void video_on_music_paused(void) {
+    music_ui_set_playing_state(0, 1);
+    if (g_v.hwnd && g_v.mode == MODE_MUSIC) {
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
+extern "C" void video_on_music_resumed(void) {
+    music_ui_set_playing_state(1, 0);
+    if (g_v.hwnd && g_v.mode == MODE_MUSIC) {
         PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
     }
 }

@@ -13,6 +13,7 @@ typedef struct {
     int  vsync;           /* 0 = minima latencia, 1 = sin tearing */
     int  audio_buffer_ms; /* 25..250 ms (para duplicacion de pantalla) */
     int  lock_aspect;     /* 1 = bloquear proporcion al redimensionar */
+    int  lyrics_offset_ms;/* adelanto de letra sincronizada en ms (ej: 1250) */
 } AirPlayConfig;
 
 void config_defaults(AirPlayConfig *cfg);

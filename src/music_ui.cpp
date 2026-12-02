@@ -26,6 +26,7 @@ enum MusicView {
 struct LyricLine {
     double time_sec;
     std::wstring text;
+    float focus;
 };
 
 struct HistoryTrack {
@@ -51,6 +52,7 @@ struct MusicState {
     double duration_sec;
     double current_elapsed_sec;
     ULONGLONG last_tick_ms;
+    ULONGLONG optimistic_until_ms;
     int is_playing;
 
     int view_mode;
@@ -59,8 +61,13 @@ struct MusicState {
     int lyrics_gen;
     int lyrics_loading;
     int lyrics_synced;
+    int lyrics_offset_ms;
     std::vector<LyricLine> lyrics;
     float lyrics_scroll_offset;
+    float smooth_scroll_y;
+    int scroll_initialized;
+    ULONGLONG last_anim_ms;
+    int is_animating;
 
     std::vector<HistoryTrack> history;
     float queue_scroll_offset;
@@ -176,6 +183,7 @@ static void parse_lyrics_lines(int is_synced, const char *raw, std::vector<Lyric
                     LyricLine ll;
                     ll.time_sec = mins * 60.0 + secs;
                     ll.text = utf8_to_wstr(txt);
+                    ll.focus = 0.0f;
                     if (!ll.text.empty()) out.push_back(ll);
                 }
             }
@@ -183,6 +191,7 @@ static void parse_lyrics_lines(int is_synced, const char *raw, std::vector<Lyric
             LyricLine ll;
             ll.time_sec = -1.0;
             ll.text = utf8_to_wstr(line.c_str());
+            ll.focus = 0.0f;
             out.push_back(ll);
         }
 
@@ -199,6 +208,9 @@ static void on_lyrics_loaded(int generation, int is_synced, const char *raw_text
         g_m.lyrics_loading = 0;
         g_m.lyrics_synced = is_synced;
         g_m.lyrics_scroll_offset = 0.0f;
+        g_m.scroll_initialized = 0;
+        g_m.smooth_scroll_y = 0.0f;
+        g_m.is_animating = 0;
         parse_lyrics_lines(is_synced, raw_text, g_m.lyrics);
         notify = (g_m.view_mode == VIEW_LYRICS);
     }
@@ -298,25 +310,42 @@ static void draw_lyrics_icon(Gdiplus::Graphics &g, float cx, float cy, int activ
     if (active || hovered) {
         Gdiplus::GraphicsPath pill;
         add_round_rect(pill, cx - 34.0f, cy - 24.0f, 68.0f, 48.0f, 14.0f);
-        Gdiplus::SolidBrush pbr(active ? Gdiplus::Color(235, 255, 255, 255) : Gdiplus::Color(40, 255, 255, 255));
+        Gdiplus::SolidBrush pbr(active ? Gdiplus::Color(238, 255, 255, 255) : Gdiplus::Color(40, 255, 255, 255));
         g.FillPath(&pbr, &pill);
     }
-    Gdiplus::Color fg = active ? Gdiplus::Color(255, 22, 22, 26) : Gdiplus::Color(200, 255, 255, 255);
-    Gdiplus::Pen pen(fg, 2.8f);
-    Gdiplus::GraphicsPath bubble;
-    add_round_rect(bubble, cx - 17.0f, cy - 14.0f, 34.0f, 24.0f, 6.0f);
-    g.DrawPath(&pen, &bubble);
-    g.DrawLine(&pen, cx - 8.0f, cy + 10.0f, cx - 12.0f, cy + 17.0f);
-    g.DrawLine(&pen, cx - 12.0f, cy + 17.0f, cx - 1.0f, cy + 10.0f);
 
-    Gdiplus::FontFamily ff(L"Segoe UI");
-    const Gdiplus::FontFamily *uff = (ff.GetLastStatus() == Gdiplus::Ok) ? &ff : Gdiplus::FontFamily::GenericSansSerif();
-    Gdiplus::Font qf(uff, 20.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Color fg = active ? Gdiplus::Color(255, 22, 22, 26) : Gdiplus::Color(210, 255, 255, 255);
+    Gdiplus::Pen pen(fg, 2.7f);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+
+    /* Globo continuo redondeado con cola integrada abajo a la izquierda */
+    float x = cx - 17.5f, y = cy - 14.5f, w = 35.0f, h = 24.5f, r = 6.0f, d = r * 2.0f;
+    Gdiplus::GraphicsPath bubble;
+    bubble.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    bubble.AddLine(x + w - r, y + h, x + 13.5f, y + h);
+    bubble.AddLine(x + 13.5f, y + h, x + 5.5f, y + h + 6.5f);
+    bubble.AddLine(x + 5.5f, y + h + 6.5f, x + 6.5f, y + h);
+    bubble.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    bubble.AddArc(x, y, d, d, 180.0f, 90.0f);
+    bubble.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    bubble.CloseFigure();
+    g.DrawPath(&pen, &bubble);
+
+    /* Comillas vectoriales limpias (estilo Apple Music) */
     Gdiplus::SolidBrush qbr(fg);
-    Gdiplus::StringFormat sf;
-    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    g.DrawString(L"\u201D", -1, &qf, Gdiplus::RectF(cx - 17.0f, cy - 14.0f, 34.0f, 28.0f), &sf, &qbr);
+    Gdiplus::Pen qpen(fg, 2.4f);
+    qpen.SetStartCap(Gdiplus::LineCapRound);
+    qpen.SetEndCap(Gdiplus::LineCapRound);
+
+    float qxs[2] = { cx - 5.0f, cx + 4.8f };
+    float qy = cy - 4.4f;
+    for (int i = 0; i < 2; i++) {
+        float qx = qxs[i];
+        g.FillEllipse(&qbr, qx - 3.0f, qy - 3.0f, 6.0f, 6.0f);
+        g.DrawArc(&qpen, qx - 5.2f, qy - 2.6f, 7.6f, 10.0f, -15.0f, 115.0f);
+    }
 }
 
 static void draw_queue_icon(Gdiplus::Graphics &g, float cx, float cy, int active, int hovered) {
@@ -414,6 +443,7 @@ extern "C" int music_ui_init(const char *device_name, MusicRedrawNotifyCb on_red
     g_m.lock_ready = 1;
     g_m.on_redraw = on_redraw;
     g_m.is_playing = 1;
+    g_m.optimistic_until_ms = 0;
     g_m.view_mode = VIEW_PLAYER;
     g_m.hover_btn = MUSIC_ACT_NONE;
     g_m.cover_bmp = NULL;
@@ -422,7 +452,12 @@ extern "C" int music_ui_init(const char *device_name, MusicRedrawNotifyCb on_red
     g_m.lyrics_gen = 0;
     g_m.lyrics_loading = 0;
     g_m.lyrics_synced = 0;
+    g_m.lyrics_offset_ms = 1250;
     g_m.lyrics_scroll_offset = 0.0f;
+    g_m.smooth_scroll_y = 0.0f;
+    g_m.scroll_initialized = 0;
+    g_m.last_anim_ms = 0;
+    g_m.is_animating = 0;
     g_m.queue_scroll_offset = 0.0f;
     snprintf(g_m.device_name, sizeof(g_m.device_name), "%s", device_name ? device_name : "AirPlay");
 
@@ -450,11 +485,19 @@ extern "C" int music_ui_set_metadata(const char *title, const char *artist, cons
         snprintf(g_m.artist, sizeof(g_m.artist), "%s", na);
         snprintf(g_m.album, sizeof(g_m.album), "%s", nal);
 
+        /* Resetear progreso y scroll para que la cancion nueva arranque siempre desde arriba */
+        g_m.has_progress = 0;
+        g_m.current_elapsed_sec = 0.0;
+        g_m.last_tick_ms = GetTickCount64();
+
         g_m.lyrics_gen++;
         gen_to_fetch = g_m.lyrics_gen;
         g_m.lyrics.clear();
         g_m.lyrics_synced = 0;
         g_m.lyrics_scroll_offset = 0.0f;
+        g_m.smooth_scroll_y = 0.0f;
+        g_m.scroll_initialized = 0;
+        g_m.is_animating = 0;
         g_m.lyrics_loading = (nt[0] != '\0') ? 1 : 0;
 
         if (nt[0] != '\0') {
@@ -547,13 +590,47 @@ extern "C" void music_ui_set_progress(uint32_t start, uint32_t curr, uint32_t en
     LeaveCriticalSection(&g_m.lock);
 }
 
-extern "C" void music_ui_set_playing_state(int is_playing) {
+extern "C" void music_ui_set_lyrics_offset_ms(int offset_ms) {
+    if (!g_m.lock_ready) return;
+    EnterCriticalSection(&g_m.lock);
+    g_m.lyrics_offset_ms = offset_ms;
+    LeaveCriticalSection(&g_m.lock);
+}
+
+extern "C" void music_ui_set_playing_state(int is_playing, int force_now) {
+    if (!g_m.lock_ready) return;
+    EnterCriticalSection(&g_m.lock);
+    ULONGLONG now = GetTickCount64();
+    if (!force_now && now < g_m.optimistic_until_ms) {
+        LeaveCriticalSection(&g_m.lock);
+        return;
+    }
+    get_elapsed_locked();
+    g_m.is_playing = is_playing ? 1 : 0;
+    g_m.last_tick_ms = now;
+    if (force_now) g_m.optimistic_until_ms = 0;
+    LeaveCriticalSection(&g_m.lock);
+}
+
+extern "C" void music_ui_toggle_play_optimistic(void) {
     if (!g_m.lock_ready) return;
     EnterCriticalSection(&g_m.lock);
     get_elapsed_locked();
-    g_m.is_playing = is_playing ? 1 : 0;
+    g_m.is_playing = !g_m.is_playing;
     g_m.last_tick_ms = GetTickCount64();
+    g_m.optimistic_until_ms = g_m.last_tick_ms + 650;
     LeaveCriticalSection(&g_m.lock);
+}
+
+extern "C" int music_ui_recommended_tick_ms(void) {
+    if (!g_m.lock_ready) return 200;
+    int ms = 200;
+    EnterCriticalSection(&g_m.lock);
+    if (g_m.view_mode == VIEW_LYRICS && g_m.lyrics_synced) {
+        ms = g_m.is_animating ? 20 : 80;
+    }
+    LeaveCriticalSection(&g_m.lock);
+    return ms;
 }
 
 extern "C" int music_ui_on_mouse_move(float vx, float vy) {
@@ -584,6 +661,8 @@ extern "C" void music_ui_toggle_lyrics(void) {
     EnterCriticalSection(&g_m.lock);
     g_m.view_mode = (g_m.view_mode == VIEW_LYRICS) ? VIEW_PLAYER : VIEW_LYRICS;
     g_m.lyrics_scroll_offset = 0.0f;
+    g_m.scroll_initialized = 0;
+    g_m.last_anim_ms = GetTickCount64();
     LeaveCriticalSection(&g_m.lock);
 }
 
@@ -616,13 +695,18 @@ extern "C" void music_ui_clear(void) {
     g_m.artist[0] = '\0';
     g_m.album[0] = '\0';
     g_m.has_progress = 0;
+    g_m.current_elapsed_sec = 0.0;
     g_m.is_playing = 1;
+    g_m.optimistic_until_ms = 0;
     g_m.view_mode = VIEW_PLAYER;
     g_m.hover_btn = MUSIC_ACT_NONE;
     g_m.lyrics_gen++;
     g_m.lyrics_loading = 0;
     g_m.lyrics.clear();
     g_m.lyrics_scroll_offset = 0.0f;
+    g_m.smooth_scroll_y = 0.0f;
+    g_m.scroll_initialized = 0;
+    g_m.is_animating = 0;
     g_m.queue_scroll_offset = 0.0f;
     delete g_m.cover_bmp; g_m.cover_bmp = NULL;
     delete g_m.blur_bg_bmp; g_m.blur_bg_bmp = NULL;
@@ -762,33 +846,77 @@ extern "C" int music_ui_render_bgra(uint8_t *dst_bgra, int w, int h) {
                 g.DrawString(L"Letra no disponible para esta canci\u00F3n", -1, &font_mini_sub,
                              Gdiplus::RectF(pad, 470.0f, content_w, 44.0f), &sf_center, &br_sub);
             } else if (g_m.lyrics_synced) {
+                double lyric_time = elapsed + (double)g_m.lyrics_offset_ms / 1000.0;
                 int active_idx = 0;
                 for (size_t i = 0; i < g_m.lyrics.size(); i++) {
-                    if (g_m.lyrics[i].time_sec <= elapsed + 0.35) active_idx = (int)i;
+                    if (g_m.lyrics[i].time_sec <= lyric_time) active_idx = (int)i;
                 }
 
-                std::vector<float> heights(g_m.lyrics.size(), 44.0f);
+                ULONGLONG now_anim = GetTickCount64();
+                float dt = (g_m.last_anim_ms > 0) ? ((float)(now_anim - g_m.last_anim_ms) / 1000.0f) : 0.016f;
+                if (dt < 0.001f) dt = 0.001f;
+                if (dt > 0.1f) dt = 0.1f;
+                g_m.last_anim_ms = now_anim;
+
+                std::vector<float> heights(g_m.lyrics.size(), 48.0f);
                 float active_y_raw = 0.0f;
                 float total_y = 0.0f;
                 for (size_t i = 0; i < g_m.lyrics.size(); i++) {
-                    Gdiplus::Font *f = ((int)i == active_idx) ? &font_lyric_active : &font_lyric_dim;
                     Gdiplus::RectF bound;
-                    g.MeasureString(g_m.lyrics[i].text.c_str(), -1, f, Gdiplus::RectF(0, 0, content_w, 600.0f), &sf_wrap, &bound);
-                    heights[i] = bound.Height + 22.0f;
+                    g.MeasureString(g_m.lyrics[i].text.c_str(), -1, &font_lyric_active,
+                                    Gdiplus::RectF(0, 0, content_w, 600.0f), &sf_wrap, &bound);
+                    heights[i] = bound.Height + 24.0f;
                     if ((int)i == active_idx) active_y_raw = total_y;
                     total_y += heights[i];
                 }
 
-                float start_y = 430.0f - active_y_raw - g_m.lyrics_scroll_offset;
-                float cur_y = start_y;
-                Gdiplus::SolidBrush br_dim(Gdiplus::Color(92, 255, 255, 255));
+                float target_scroll = active_y_raw + g_m.lyrics_scroll_offset;
+                if (!g_m.scroll_initialized) {
+                    g_m.smooth_scroll_y = target_scroll;
+                    g_m.scroll_initialized = 1;
+                    for (size_t i = 0; i < g_m.lyrics.size(); i++) {
+                        g_m.lyrics[i].focus = ((int)i == active_idx) ? 1.0f : 0.0f;
+                    }
+                } else {
+                    float ks = 1.0f - expf(-9.5f * dt);
+                    g_m.smooth_scroll_y += (target_scroll - g_m.smooth_scroll_y) * ks;
+                    if (fabsf(target_scroll - g_m.smooth_scroll_y) < 0.35f) {
+                        g_m.smooth_scroll_y = target_scroll;
+                    }
+                }
+
+                int still_anim = (fabsf(target_scroll - g_m.smooth_scroll_y) > 0.35f) ? 1 : 0;
+                float kf = 1.0f - expf(-10.5f * dt);
+                for (size_t i = 0; i < g_m.lyrics.size(); i++) {
+                    float target_f = ((int)i == active_idx) ? 1.0f : 0.0f;
+                    g_m.lyrics[i].focus += (target_f - g_m.lyrics[i].focus) * kf;
+                    if (fabsf(target_f - g_m.lyrics[i].focus) < 0.01f) {
+                        g_m.lyrics[i].focus = target_f;
+                    } else {
+                        still_anim = 1;
+                    }
+                }
+                g_m.is_animating = still_anim;
+
+                float cur_y = 395.0f - g_m.smooth_scroll_y;
                 for (size_t i = 0; i < g_m.lyrics.size(); i++) {
                     if (cur_y + heights[i] >= 150.0f && cur_y <= 920.0f) {
-                        int is_cur = ((int)i == active_idx);
-                        Gdiplus::Font *f = is_cur ? &font_lyric_active : &font_lyric_dim;
-                        Gdiplus::SolidBrush *b = is_cur ? &br_white : &br_dim;
-                        g.DrawString(g_m.lyrics[i].text.c_str(), -1, f,
-                                     Gdiplus::RectF(pad, cur_y, content_w, heights[i]), &sf_wrap, b);
+                        float focus = g_m.lyrics[i].focus;
+                        float edge_fade = 1.0f;
+                        if (cur_y < 235.0f) edge_fade = (cur_y - 155.0f) / 80.0f;
+                        else if (cur_y > 810.0f) edge_fade = (905.0f - cur_y) / 95.0f;
+                        if (edge_fade < 0.0f) edge_fade = 0.0f;
+                        if (edge_fade > 1.0f) edge_fade = 1.0f;
+
+                        BYTE alpha = (BYTE)((88.0f + 164.0f * focus) * edge_fade);
+                        float sc = 0.91f + 0.09f * focus;
+                        Gdiplus::GraphicsState ls = g.Save();
+                        g.TranslateTransform(pad, cur_y);
+                        g.ScaleTransform(sc, sc);
+                        Gdiplus::SolidBrush lbr(Gdiplus::Color(alpha, 255, 255, 255));
+                        g.DrawString(g_m.lyrics[i].text.c_str(), -1, &font_lyric_active,
+                                     Gdiplus::RectF(0.0f, 0.0f, content_w, heights[i]), &sf_wrap, &lbr);
+                        g.Restore(ls);
                     }
                     cur_y += heights[i];
                 }
