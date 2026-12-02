@@ -133,11 +133,21 @@ int main(int argc, char *argv[]) {
              (unsigned char)hw_addr[0], (unsigned char)hw_addr[1], (unsigned char)hw_addr[2],
              (unsigned char)hw_addr[3], (unsigned char)hw_addr[4], (unsigned char)hw_addr[5]);
 
+    char tmp_dir[MAX_PATH] = {0};
+    char keyfile[MAX_PATH + 64] = {0};
+    DWORD tlen = GetTempPathA((DWORD)sizeof(tmp_dir), tmp_dir);
+    if (tlen > 0 && tlen < sizeof(tmp_dir)) {
+        snprintf(keyfile, sizeof(keyfile), "%sairplay_stage1.pem", tmp_dir);
+    } else {
+        snprintf(keyfile, sizeof(keyfile), "airplay_stage1.pem");
+    }
+
     printf("==================================================\n");
     printf(" AirPlay Etapa 1 - Prueba de conexion (sin Bonjour)\n");
     printf("==================================================\n");
     printf("Nombre visible en iPhone: %s\n", server_name);
     printf("ID de dispositivo:        %s\n", device_id);
+    printf("Archivo de clave:         %s\n", keyfile);
     fflush(stdout);
 
     raop_callbacks_t cbs;
@@ -150,6 +160,7 @@ int main(int argc, char *argv[]) {
     cbs.video_flush      = on_video_flush;
     cbs.audio_set_volume = on_audio_volume;
 
+    printf("[1/6] Iniciando raop_init...\n"); fflush(stdout);
     raop_t *raop = raop_init(&cbs);
     if (!raop) {
         fprintf(stderr, "Error: raop_init devolvio NULL.\n");
@@ -157,7 +168,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (raop_init2(raop, 0, device_id, NULL) < 0) {
+    printf("[2/6] Iniciando raop_init2...\n"); fflush(stdout);
+    if (raop_init2(raop, 0, device_id, keyfile) != 0) {
         fprintf(stderr, "Error: raop_init2 fallo.\n");
         raop_destroy(raop);
         WSACleanup();
@@ -171,17 +183,20 @@ int main(int argc, char *argv[]) {
     raop_set_plist(raop, "refreshRate", 60);
     raop_set_plist(raop, "maxFPS", 60);
 
+    printf("[3/6] Iniciando dnssd_init...\n"); fflush(stdout);
     int dnssd_err = 0;
     dnssd_t *dnssd = dnssd_init(server_name, (int)strlen(server_name), hw_addr, 6, &dnssd_err, 0);
-    if (!dnssd) {
+    if (!dnssd || dnssd_err != 0) {
         fprintf(stderr, "Error: dnssd_init fallo (%d).\n", dnssd_err);
         raop_destroy(raop);
         WSACleanup();
         return 1;
     }
 
+    printf("[4/6] Vinculando dnssd a raop...\n"); fflush(stdout);
     raop_set_dnssd(raop, dnssd);
 
+    printf("[5/6] Iniciando servidor TCP en puerto 7000...\n"); fflush(stdout);
     unsigned short port = 7000;
     if (raop_start(raop, &port) < 0) {
         fprintf(stderr, "Error: no se pudo iniciar el servidor en puerto %u.\n", (unsigned)port);
@@ -192,9 +207,10 @@ int main(int argc, char *argv[]) {
     }
     raop_set_port(raop, port);
 
-    dnssd_register_raop(dnssd, port);
-    dnssd_register_airplay(dnssd, port);
-
+    printf("[6/6] Anunciando servicios mDNS...\n"); fflush(stdout);
+    int r_raop = dnssd_register_raop(dnssd, port);
+    int r_air  = dnssd_register_airplay(dnssd, port);
+    printf("Registro mDNS -> raop=%d, airplay=%d\n", r_raop, r_air);
     printf("Servidor escuchando en puerto TCP %u.\n", (unsigned)port);
     printf("\nEn tu iPhone: Centro de Control -> Duplicar pantalla -> %s\n", server_name);
     printf("Presiona Ctrl+C para detener.\n\n");
