@@ -11,7 +11,7 @@ typedef struct {
     int  height;          /* 0 = usar preset */
     int  fps;             /* 30 o 60 */
     int  vsync;           /* 0 = minima latencia, 1 = sin tearing */
-    int  audio_buffer_ms; /* 25..250 ms */
+    int  audio_buffer_ms; /* 25..250 ms (para duplicacion de pantalla) */
     int  lock_aspect;     /* 1 = bloquear proporcion al redimensionar */
 } AirPlayConfig;
 

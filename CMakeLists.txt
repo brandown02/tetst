@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AirPlayStage2 C CXX)
+project(AirPlayStage2 C CXX RC)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -19,10 +19,13 @@ file(GLOB UXPLAY_LLHTTP   "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/llhttp/*.c")
 add_executable(AirPlayStage2
     src/main.cpp
     src/config.cpp
+    src/dacp_client.cpp
+    src/lyrics_client.cpp
     src/music_ui.cpp
     src/video_d3d11.cpp
     src/audio_wasapi.cpp
     src/mdns_shim.c
+    src/app.rc
     ${UXPLAY_CORE}
     ${UXPLAY_PLAYFAIR}
     ${UXPLAY_LLHTTP}
@@ -46,8 +49,8 @@ target_compile_definitions(AirPlayStage2 PRIVATE
 )
 
 target_compile_options(AirPlayStage2 PRIVATE
-    ${OPENSSL_STATIC_CFLAGS_OTHER}
-    ${PLIST_STATIC_CFLAGS_OTHER}
+    $<$<NOT:$<COMPILE_LANGUAGE:RC>>:${OPENSSL_STATIC_CFLAGS_OTHER}>
+    $<$<NOT:$<COMPILE_LANGUAGE:RC>>:${PLIST_STATIC_CFLAGS_OTHER}>
 )
 
 target_link_directories(AirPlayStage2 PRIVATE
@@ -73,6 +76,8 @@ target_link_libraries(AirPlayStage2 PRIVATE
     d3dcompiler
     dwmapi
     gdiplus
+    winhttp
+    shell32
     ole32
     uuid
     winmm

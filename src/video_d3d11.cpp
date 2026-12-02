@@ -1,5 +1,6 @@
 #define _WIN32_WINNT 0x0600
 #include <windows.h>
+#include <shellapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
@@ -18,8 +19,11 @@ extern "C" {
 #include <libavutil/log.h>
 }
 
+#include "resource.h"
 #include "video_d3d11.h"
 #include "music_ui.h"
+#include "audio_wasapi.h"
+#include "dacp_client.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -29,9 +33,11 @@ extern "C" {
 #define WM_APP_HIDE         (WM_APP + 2)
 #define WM_APP_QUIT         (WM_APP + 3)
 #define WM_APP_MUSIC_REDRAW (WM_APP + 4)
+#define WM_APP_TRAY         (WM_APP + 10)
 
 #define TIMER_MUSIC_TICK 101
 
+#define MENU_STATUS_HEADER   2000
 #define MENU_PRESET_LOW      2001
 #define MENU_PRESET_BALANCED 2002
 #define MENU_PRESET_HIGH     2003
@@ -41,6 +47,9 @@ extern "C" {
 #define MENU_TOGGLE_VSYNC    2020
 #define MENU_TOGGLE_ASPECT   2021
 #define MENU_FULLSCREEN      2030
+#define MENU_OPEN_CFG        2031
+#define MENU_SHOW_WINDOW     2032
+#define MENU_EXIT_APP        2099
 
 enum DisplayMode {
     MODE_IDLE = 0,
@@ -86,11 +95,18 @@ struct VideoState {
     volatile LONG mode;
 
     AirPlayConfig cfg;
+    char cfg_path[MAX_PATH];
     VideoConfigChangedCb on_cfg_change;
+    VideoExitRequestedCb on_exit_req;
 
     HANDLE ui_thread;
     HANDLE ui_ready_ev;
     HWND hwnd;
+    HICON hicon_big;
+    HICON hicon_small;
+    NOTIFYICONDATAW nid;
+    int tray_added;
+    UINT msg_taskbar_created;
     char title[128];
 
     ID3D11Device *device;
@@ -107,6 +123,11 @@ struct VideoState {
     int tex_h;
     int client_w;
     int client_h;
+    float vp_x;
+    float vp_y;
+    float vp_w;
+    float vp_h;
+    int hover_hand;
 
     int is_fullscreen;
     WINDOWPLACEMENT saved_placement;
@@ -120,6 +141,39 @@ static void safe_release(T *&p) {
     if (p) {
         p->Release();
         p = NULL;
+    }
+}
+
+static void on_music_redraw_from_lyrics(void) {
+    if (g_v.hwnd && g_v.mode == MODE_MUSIC) {
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
+static void tray_add(HWND hwnd) {
+    if (!hwnd || g_v.tray_added) return;
+    memset(&g_v.nid, 0, sizeof(g_v.nid));
+    g_v.nid.cbSize = sizeof(g_v.nid);
+    g_v.nid.hWnd = hwnd;
+    g_v.nid.uID = 1;
+    g_v.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_v.nid.uCallbackMessage = WM_APP_TRAY;
+    g_v.nid.hIcon = g_v.hicon_small ? g_v.hicon_small : g_v.hicon_big;
+
+    char tip_utf8[128];
+    snprintf(tip_utf8, sizeof(tip_utf8), "AirPlay - %s", g_v.title);
+    MultiByteToWideChar(CP_UTF8, 0, tip_utf8, -1, g_v.nid.szTip, 128);
+    g_v.nid.szTip[127] = L'\0';
+
+    if (Shell_NotifyIconW(NIM_ADD, &g_v.nid)) {
+        g_v.tray_added = 1;
+    }
+}
+
+static void tray_remove(void) {
+    if (g_v.tray_added) {
+        Shell_NotifyIconW(NIM_DELETE, &g_v.nid);
+        g_v.tray_added = 0;
     }
 }
 
@@ -247,9 +301,9 @@ static void resize_window_to_content(HWND hwnd, int content_w, int content_h, in
 
     int target_cw, target_ch;
     if (is_music) {
-        target_ch = (int)(work_h * 0.56);
-        if (target_ch < 460) target_ch = 460;
-        if (target_ch > 620) target_ch = 620;
+        target_ch = (int)(work_h * 0.62);
+        if (target_ch < 500) target_ch = 500;
+        if (target_ch > 680) target_ch = 680;
         target_cw = (int)lround((double)target_ch * ((double)content_w / (double)content_h));
     } else {
         int max_w = (int)(work_w * 0.85);
@@ -455,6 +509,10 @@ static void d3d_render(void) {
             vp_x = 0.0f;
             vp_y = ((float)g_v.client_h - vp_h) * 0.5f;
         }
+        g_v.vp_x = vp_x;
+        g_v.vp_y = vp_y;
+        g_v.vp_w = vp_w;
+        g_v.vp_h = vp_h;
 
         D3D11_VIEWPORT vp;
         vp.TopLeftX = vp_x;
@@ -477,10 +535,53 @@ static void d3d_render(void) {
     g_v.swapchain->Present(g_v.cfg.vsync ? 1 : 0, 0);
 }
 
-static void show_context_menu(HWND hwnd) {
+static int client_to_music_coords(int mx, int my, float *out_vx, float *out_vy) {
+    if (g_v.vp_w <= 1.0f || g_v.vp_h <= 1.0f) return 0;
+    float vx = ((float)mx - g_v.vp_x) * ((float)MUSIC_UI_W / g_v.vp_w);
+    float vy = ((float)my - g_v.vp_y) * ((float)MUSIC_UI_H / g_v.vp_h);
+    if (vx < 0.0f || vx > (float)MUSIC_UI_W || vy < 0.0f || vy > (float)MUSIC_UI_H) return 0;
+    *out_vx = vx;
+    *out_vy = vy;
+    return 1;
+}
+
+static int handle_music_click(int mx, int my) {
+    float vx = 0.0f, vy = 0.0f;
+    if (!client_to_music_coords(mx, my, &vx, &vy)) return 0;
+    int act = music_ui_on_click(vx, vy);
+    if (act == MUSIC_ACT_PREV) {
+        dacp_send_command_async("previtem");
+        return 1;
+    } else if (act == MUSIC_ACT_PLAYPAUSE) {
+        dacp_send_command_async("playpause");
+        return 1;
+    } else if (act == MUSIC_ACT_NEXT) {
+        dacp_send_command_async("nextitem");
+        return 1;
+    } else if (act == MUSIC_ACT_LYRICS || act == MUSIC_ACT_QUEUE) {
+        refresh_music_frame_locked();
+        d3d_render();
+        return 1;
+    }
+    return 0;
+}
+
+static void show_context_menu(HWND hwnd, int from_tray) {
     HMENU menu = CreatePopupMenu();
     HMENU sub_q = CreatePopupMenu();
     HMENU sub_fps = CreatePopupMenu();
+
+    char hdr_utf8[160];
+    snprintf(hdr_utf8, sizeof(hdr_utf8), "AirPlay  -  %s", g_v.title);
+    wchar_t w_hdr[160];
+    MultiByteToWideChar(CP_UTF8, 0, hdr_utf8, -1, w_hdr, 160);
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, MENU_STATUS_HEADER, w_hdr);
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+
+    if (from_tray && g_v.mode != MODE_IDLE) {
+        AppendMenuW(menu, MF_STRING, MENU_SHOW_WINDOW, L"Mostrar ventana");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    }
 
     AppendMenuW(sub_q, MF_STRING | (strcmp(g_v.cfg.preset, "low") == 0 ? MF_CHECKED : 0), MENU_PRESET_LOW, L"Baja (720p)");
     AppendMenuW(sub_q, MF_STRING | (strcmp(g_v.cfg.preset, "balanced") == 0 ? MF_CHECKED : 0), MENU_PRESET_BALANCED, L"Equilibrada (1080p)");
@@ -495,16 +596,28 @@ static void show_context_menu(HWND hwnd) {
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (g_v.cfg.vsync ? MF_CHECKED : 0), MENU_TOGGLE_VSYNC, L"VSync (evitar tearing)");
     AppendMenuW(menu, MF_STRING | (g_v.cfg.lock_aspect ? MF_CHECKED : 0), MENU_TOGGLE_ASPECT, L"Mantener relaci\u00F3n de aspecto");
+    if (!from_tray) {
+        AppendMenuW(menu, MF_STRING | (g_v.is_fullscreen ? MF_CHECKED : 0), MENU_FULLSCREEN, L"Pantalla completa (F)");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING | (g_v.is_fullscreen ? MF_CHECKED : 0), MENU_FULLSCREEN, L"Pantalla completa (F)");
+    AppendMenuW(menu, MF_STRING, MENU_OPEN_CFG, L"Abrir airplay.cfg");
+    AppendMenuW(menu, MF_STRING, MENU_EXIT_APP, L"Salir");
 
     POINT pt;
     GetCursorPos(&pt);
+    if (from_tray) SetForegroundWindow(hwnd);
     UINT cmd = (UINT)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    if (from_tray) PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
     int cfg_changed = 0;
     switch (cmd) {
+        case MENU_SHOW_WINDOW:
+            if (g_v.mode != MODE_IDLE) {
+                ShowWindow(hwnd, SW_SHOWNORMAL);
+                SetForegroundWindow(hwnd);
+            }
+            break;
         case MENU_PRESET_LOW:      snprintf(g_v.cfg.preset, sizeof(g_v.cfg.preset), "low");      g_v.cfg.width = 0; g_v.cfg.height = 0; cfg_changed = 1; break;
         case MENU_PRESET_BALANCED: snprintf(g_v.cfg.preset, sizeof(g_v.cfg.preset), "balanced"); g_v.cfg.width = 0; g_v.cfg.height = 0; cfg_changed = 1; break;
         case MENU_PRESET_HIGH:     snprintf(g_v.cfg.preset, sizeof(g_v.cfg.preset), "high");     g_v.cfg.width = 0; g_v.cfg.height = 0; cfg_changed = 1; break;
@@ -514,6 +627,14 @@ static void show_context_menu(HWND hwnd) {
         case MENU_TOGGLE_VSYNC:    g_v.cfg.vsync = !g_v.cfg.vsync; cfg_changed = 1; break;
         case MENU_TOGGLE_ASPECT:   g_v.cfg.lock_aspect = !g_v.cfg.lock_aspect; cfg_changed = 1; break;
         case MENU_FULLSCREEN:      toggle_fullscreen(hwnd); break;
+        case MENU_OPEN_CFG:
+            if (g_v.cfg_path[0]) {
+                ShellExecuteA(NULL, "open", g_v.cfg_path, NULL, NULL, SW_SHOWNORMAL);
+            }
+            break;
+        case MENU_EXIT_APP:
+            if (g_v.on_exit_req) g_v.on_exit_req();
+            break;
         default: break;
     }
 
@@ -523,24 +644,46 @@ static void show_context_menu(HWND hwnd) {
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_v.msg_taskbar_created != 0 && msg == g_v.msg_taskbar_created) {
+        g_v.tray_added = 0;
+        tray_add(hwnd);
+        return 0;
+    }
+
     switch (msg) {
+        case WM_APP_TRAY: {
+            UINT ev = LOWORD(lp);
+            if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+                show_context_menu(hwnd, 1);
+            } else if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
+                if (g_v.mode != MODE_IDLE) {
+                    ShowWindow(hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            return 0;
+        }
+
         case WM_APP_NEW_FRAME:
             if (g_v.mode == MODE_VIDEO) {
                 KillTimer(hwnd, TIMER_MUSIC_TICK);
+                g_v.hover_hand = 0;
             }
             d3d_render();
             return 0;
 
         case WM_APP_MUSIC_REDRAW:
             if (g_v.mode == MODE_MUSIC) {
+                music_ui_set_playing_state(audio_is_playing_recent());
                 refresh_music_frame_locked();
                 d3d_render();
-                SetTimer(hwnd, TIMER_MUSIC_TICK, 500, NULL);
+                SetTimer(hwnd, TIMER_MUSIC_TICK, 300, NULL);
             }
             return 0;
 
         case WM_TIMER:
             if (wp == TIMER_MUSIC_TICK && g_v.mode == MODE_MUSIC && IsWindowVisible(hwnd)) {
+                music_ui_set_playing_state(audio_is_playing_recent());
                 refresh_music_frame_locked();
                 d3d_render();
             }
@@ -548,6 +691,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_HIDE:
             KillTimer(hwnd, TIMER_MUSIC_TICK);
+            g_v.hover_hand = 0;
             if (g_v.is_fullscreen) toggle_fullscreen(hwnd);
             ShowWindow(hwnd, SW_HIDE);
             safe_release(g_v.video_srv);
@@ -592,12 +736,54 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND:
             return 1;
 
+        case WM_MOUSEMOVE:
+            if (g_v.mode == MODE_MUSIC) {
+                int mx = (int)(short)LOWORD(lp);
+                int my = (int)(short)HIWORD(lp);
+                float vx = -1.0f, vy = -1.0f;
+                client_to_music_coords(mx, my, &vx, &vy);
+                int st = music_ui_on_mouse_move(vx, vy);
+                g_v.hover_hand = (st == 2 || st == 3) ? 1 : 0;
+                if (st == 1 || st == 2) {
+                    refresh_music_frame_locked();
+                    d3d_render();
+                }
+            }
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && g_v.mode == MODE_MUSIC && g_v.hover_hand) {
+                SetCursor(LoadCursorW(NULL, MAKEINTRESOURCEW(32649))); /* IDC_HAND */
+                return TRUE;
+            }
+            break;
+
+        case WM_LBUTTONUP:
+            if (g_v.mode == MODE_MUSIC) {
+                handle_music_click((int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+            }
+            return 0;
+
         case WM_LBUTTONDBLCLK:
+            if (g_v.mode == MODE_MUSIC) {
+                if (handle_music_click((int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
+                    return 0;
+                }
+            }
             toggle_fullscreen(hwnd);
             return 0;
 
+        case WM_MOUSEWHEEL:
+            if (g_v.mode == MODE_MUSIC) {
+                short delta = (short)HIWORD(wp);
+                music_ui_on_scroll((int)delta);
+                refresh_music_frame_locked();
+                d3d_render();
+            }
+            return 0;
+
         case WM_RBUTTONUP:
-            show_context_menu(hwnd);
+            show_context_menu(hwnd, 0);
             return 0;
 
         case WM_KEYDOWN:
@@ -605,6 +791,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 toggle_fullscreen(hwnd);
             } else if (wp == VK_ESCAPE && g_v.is_fullscreen) {
                 toggle_fullscreen(hwnd);
+            } else if (g_v.mode == MODE_MUSIC) {
+                if (wp == VK_SPACE) {
+                    dacp_send_command_async("playpause");
+                } else if (wp == VK_LEFT) {
+                    dacp_send_command_async("previtem");
+                } else if (wp == VK_RIGHT) {
+                    dacp_send_command_async("nextitem");
+                } else if (wp == 'L') {
+                    music_ui_toggle_lyrics();
+                    refresh_music_frame_locked();
+                    d3d_render();
+                } else if (wp == 'Q') {
+                    music_ui_toggle_queue();
+                    refresh_music_frame_locked();
+                    d3d_render();
+                }
             }
             return 0;
 
@@ -615,6 +817,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DESTROY:
+            tray_remove();
             PostQuitMessage(0);
             return 0;
     }
@@ -624,6 +827,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static DWORD WINAPI ui_thread_proc(LPVOID arg) {
     (void)arg;
     HINSTANCE hinst = GetModuleHandleW(NULL);
+    g_v.msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+
+    g_v.hicon_big   = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+    g_v.hicon_small = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -631,7 +838,9 @@ static DWORD WINAPI ui_thread_proc(LPVOID arg) {
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
+    wc.hIcon = g_v.hicon_big;
+    wc.hIconSm = g_v.hicon_small;
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); /* IDC_ARROW */
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"AirPlayD3D11Window";
     RegisterClassExW(&wc);
@@ -649,12 +858,16 @@ static DWORD WINAPI ui_thread_proc(LPVOID arg) {
     );
 
     if (hwnd) {
+        if (g_v.hicon_big)   SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_v.hicon_big);
+        if (g_v.hicon_small) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_v.hicon_small);
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         if (d3d_init(hwnd) != 0) {
             fprintf(stderr, "[VIDEO] Error al inicializar Direct3D 11.\n");
             DestroyWindow(hwnd);
             hwnd = NULL;
+        } else {
+            tray_add(hwnd);
         }
     }
 
@@ -669,22 +882,27 @@ static DWORD WINAPI ui_thread_proc(LPVOID arg) {
     }
 
     d3d_cleanup();
+    if (g_v.hicon_big)   { DestroyIcon(g_v.hicon_big);   g_v.hicon_big = NULL; }
+    if (g_v.hicon_small) { DestroyIcon(g_v.hicon_small); g_v.hicon_small = NULL; }
     g_v.hwnd = NULL;
     return 0;
 }
 
-extern "C" int video_init(const char *window_title, const AirPlayConfig *initial_cfg, VideoConfigChangedCb on_cfg_change) {
+extern "C" int video_init(const char *window_title, const char *cfg_path, const AirPlayConfig *initial_cfg,
+                          VideoConfigChangedCb on_cfg_change, VideoExitRequestedCb on_exit_req) {
     memset(&g_v, 0, sizeof(g_v));
     InitializeCriticalSection(&g_v.dec_lock);
     InitializeCriticalSection(&g_v.frame_lock);
     g_v.locks_ready = 1;
     g_v.on_cfg_change = on_cfg_change;
+    g_v.on_exit_req = on_exit_req;
     if (initial_cfg) g_v.cfg = *initial_cfg;
     else config_defaults(&g_v.cfg);
+    if (cfg_path) snprintf(g_v.cfg_path, sizeof(g_v.cfg_path), "%s", cfg_path);
 
     av_log_set_level(AV_LOG_ERROR);
     snprintf(g_v.title, sizeof(g_v.title), "%s", window_title ? window_title : "AirPlay");
-    music_ui_init(g_v.title);
+    music_ui_init(g_v.title, on_music_redraw_from_lyrics);
 
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!codec) {
@@ -733,7 +951,6 @@ extern "C" void video_feed_h264(const uint8_t *data, int len) {
                 int h = g_v.av_frame->height;
                 if (w <= 0 || h <= 0) continue;
 
-                /* Normalizar YUVJ obsoleto a YUV + rango explicito (elimina spam de swscaler y corrige colores) */
                 AVPixelFormat src_fmt = (AVPixelFormat)g_v.av_frame->format;
                 int src_range = (g_v.av_frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
                 if (src_fmt == AV_PIX_FMT_YUVJ420P) { src_fmt = AV_PIX_FMT_YUV420P; src_range = 1; }
@@ -803,13 +1020,14 @@ extern "C" void video_notify_audio_active(void) {
     }
 }
 
-extern "C" void video_on_music_metadata(const char *title, const char *artist, const char *album) {
-    music_ui_set_metadata(title, artist, album);
-    if (!g_v.hwnd) return;
-    if (g_v.mode != MODE_VIDEO) {
+extern "C" int video_on_music_metadata(const char *title, const char *artist, const char *album) {
+    int changed = music_ui_set_metadata(title, artist, album);
+    if (!g_v.hwnd) return changed;
+    if (g_v.mode != MODE_VIDEO && (changed || g_v.mode == MODE_IDLE)) {
         InterlockedExchange(&g_v.mode, MODE_MUSIC);
         PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
     }
+    return changed;
 }
 
 extern "C" void video_on_music_coverart(const uint8_t *bytes, int len) {

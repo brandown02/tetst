@@ -1,6 +1,7 @@
 #define _WIN32_WINNT 0x0600
 #define INITGUID
 #include <windows.h>
+#include <mmsystem.h>
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -27,7 +28,8 @@ extern "C" {
 #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
 #endif
 
-#define AUDIO_RING_CAP (256 * 1024)
+#define AUDIO_RING_CAP (1024 * 1024) /* ~5.9 segundos @ 44.1kHz 16-bit estereo */
+#define BYTES_PER_MS   176           /* 44100 * 4 / 1000 = 176.4 */
 
 struct AudioState {
     CRITICAL_SECTION dec_lock;
@@ -47,7 +49,11 @@ struct AudioState {
     size_t r_head;
     size_t r_tail;
     size_t r_used;
-    volatile LONG max_latency_bytes;
+    int prebuffering;
+    int music_mode;
+
+    volatile LONG mirroring_latency_ms;
+    volatile ULONGLONG last_pkt_ms;
 
     volatile LONG running;
     HANDLE play_thread;
@@ -56,25 +62,47 @@ struct AudioState {
 
 static AudioState g_a;
 
+static size_t target_max_bytes_locked(void) {
+    int ms = g_a.music_mode ? 1200 : (int)g_a.mirroring_latency_ms;
+    if (ms < 30) ms = 30;
+    if (ms > 2000) ms = 2000;
+    size_t b = (size_t)ms * BYTES_PER_MS;
+    b = (b + 3) & ~(size_t)3;
+    if (b > AUDIO_RING_CAP - 4096) b = AUDIO_RING_CAP - 4096;
+    return b;
+}
+
+static size_t target_prebuffer_bytes_locked(void) {
+    /* En musica (ALAC) juntamos 240 ms antes de arrancar para absorber rafagas de Wi-Fi */
+    int ms = g_a.music_mode ? 240 : 20;
+    size_t b = (size_t)ms * BYTES_PER_MS;
+    return (b + 3) & ~(size_t)3;
+}
+
 static void ring_clear_locked(void) {
     g_a.r_head = 0;
     g_a.r_tail = 0;
     g_a.r_used = 0;
+    g_a.prebuffering = 1;
 }
 
-static void ring_push(const uint8_t *pcm, size_t bytes) {
+static void ring_push(const uint8_t *pcm, size_t bytes, int is_music) {
     if (!pcm || bytes == 0) return;
     EnterCriticalSection(&g_a.ring_lock);
 
-    size_t max_lat = (size_t)g_a.max_latency_bytes;
-    if (max_lat < 4096) max_lat = 4096;
-    if (max_lat > AUDIO_RING_CAP - 4096) max_lat = AUDIO_RING_CAP - 4096;
+    if (g_a.music_mode != is_music) {
+        g_a.music_mode = is_music;
+        g_a.prebuffering = 1;
+    }
 
+    size_t max_lat = target_max_bytes_locked();
     if (g_a.r_used + bytes > max_lat) {
         size_t drop = (g_a.r_used + bytes) - max_lat;
         drop = (drop + 3) & ~(size_t)3;
         if (drop >= g_a.r_used) {
-            ring_clear_locked();
+            g_a.r_head = 0;
+            g_a.r_tail = 0;
+            g_a.r_used = 0;
         } else {
             g_a.r_tail = (g_a.r_tail + drop) % AUDIO_RING_CAP;
             g_a.r_used -= drop;
@@ -83,7 +111,9 @@ static void ring_push(const uint8_t *pcm, size_t bytes) {
     if (bytes > AUDIO_RING_CAP) {
         pcm += (bytes - AUDIO_RING_CAP);
         bytes = AUDIO_RING_CAP;
-        ring_clear_locked();
+        g_a.r_head = 0;
+        g_a.r_tail = 0;
+        g_a.r_used = 0;
     }
 
     size_t first = AUDIO_RING_CAP - g_a.r_head;
@@ -95,11 +125,25 @@ static void ring_push(const uint8_t *pcm, size_t bytes) {
     g_a.r_head = (g_a.r_head + bytes) % AUDIO_RING_CAP;
     g_a.r_used += bytes;
 
+    if (g_a.prebuffering && g_a.r_used >= target_prebuffer_bytes_locked()) {
+        g_a.prebuffering = 0;
+    }
+
     LeaveCriticalSection(&g_a.ring_lock);
 }
 
 static size_t ring_pop(uint8_t *out, size_t want) {
     EnterCriticalSection(&g_a.ring_lock);
+    if (g_a.prebuffering) {
+        /* Si dejaron de llegar paquetes (final de pista), vaciar lo que quedo en vez de trabarlo */
+        ULONGLONG age = GetTickCount64() - g_a.last_pkt_ms;
+        if (g_a.r_used == 0 || age < 180) {
+            LeaveCriticalSection(&g_a.ring_lock);
+            return 0;
+        }
+        g_a.prebuffering = 0;
+    }
+
     size_t take = (g_a.r_used < want) ? g_a.r_used : want;
     take &= ~(size_t)3;
     if (take > 0) {
@@ -112,6 +156,9 @@ static size_t ring_pop(uint8_t *out, size_t want) {
         g_a.r_tail = (g_a.r_tail + take) % AUDIO_RING_CAP;
         g_a.r_used -= take;
     }
+    if (g_a.r_used == 0 && g_a.music_mode) {
+        g_a.prebuffering = 1;
+    }
     LeaveCriticalSection(&g_a.ring_lock);
     return take;
 }
@@ -123,7 +170,7 @@ static int open_audio_decoder(unsigned char ct) {
     g_a.active_ct = ct;
 
     if (ct == 1) {
-        printf("[AUDIO] Formato: PCM sin comprimir\n");
+        printf("[AUDIO] Formato: PCM sin comprimir (buffer musica)\n");
         fflush(stdout);
         return 0;
     }
@@ -147,17 +194,17 @@ static int open_audio_decoder(unsigned char ct) {
         cid = AV_CODEC_ID_AAC;
         extra = aac_eld_asc;
         extra_len = sizeof(aac_eld_asc);
-        printf("[AUDIO] Decodificador: AAC-ELD (44100Hz)\n");
+        printf("[AUDIO] Decodificador: AAC-ELD (baja latencia)\n");
     } else if (ct == 4) {
         cid = AV_CODEC_ID_AAC;
         extra = aac_lc_asc;
         extra_len = sizeof(aac_lc_asc);
-        printf("[AUDIO] Decodificador: AAC-LC (44100Hz)\n");
+        printf("[AUDIO] Decodificador: AAC-LC (buffer musica)\n");
     } else if (ct == 2) {
         cid = AV_CODEC_ID_ALAC;
         extra = alac_cookie;
         extra_len = sizeof(alac_cookie);
-        printf("[AUDIO] Decodificador: ALAC (44100Hz)\n");
+        printf("[AUDIO] Decodificador: ALAC (buffer musica anti-cortes)\n");
     } else {
         fprintf(stderr, "[AUDIO] Formato ct=%u no soportado.\n", (unsigned)ct);
         return -1;
@@ -192,6 +239,9 @@ static int open_audio_decoder(unsigned char ct) {
 
 static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     (void)arg;
+    timeBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     int com_init = SUCCEEDED(hr);
 
@@ -200,7 +250,7 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     IAudioClient *client = NULL;
     IAudioRenderClient *render = NULL;
     WAVEFORMATEX wfx;
-    REFERENCE_TIME hns_buf = 500000; /* 50 ms */
+    REFERENCE_TIME hns_buf = 800000; /* 80 ms */
     UINT32 buf_frames = 0;
 
     hr = CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void **)&enumerator);
@@ -240,7 +290,7 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     while (g_a.running) {
         UINT32 padding = 0;
         if (FAILED(client->GetCurrentPadding(&padding))) {
-            Sleep(10);
+            Sleep(8);
             continue;
         }
         UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
@@ -250,12 +300,21 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
                 size_t want_bytes = (size_t)avail * 4;
                 size_t got = ring_pop(dst, want_bytes);
                 if (got < want_bytes) {
+                    /* Suavizar final en caso de corte para evitar chasquidos */
+                    if (got >= 128) {
+                        int16_t *s = (int16_t *)(dst + got - 128);
+                        for (int i = 0; i < 32; i++) {
+                            float k = (float)(31 - i) / 32.0f;
+                            s[i * 2]     = (int16_t)(s[i * 2] * k);
+                            s[i * 2 + 1] = (int16_t)(s[i * 2 + 1] * k);
+                        }
+                    }
                     memset(dst + got, 0, want_bytes - got);
                 }
                 render->ReleaseBuffer(avail, 0);
             }
         }
-        Sleep(5);
+        Sleep(4);
     }
 
     client->Stop();
@@ -266,25 +325,25 @@ cleanup:
     if (device) device->Release();
     if (enumerator) enumerator->Release();
     if (com_init) CoUninitialize();
+    timeEndPeriod(1);
     return 0;
 }
 
 extern "C" void audio_set_max_latency_ms(int ms) {
     if (ms < 25) ms = 25;
     if (ms > 250) ms = 250;
-    LONG bytes = (LONG)((ms * 44100LL * 4LL) / 1000LL);
-    bytes = (bytes + 3) & ~3L;
-    InterlockedExchange(&g_a.max_latency_bytes, bytes);
+    InterlockedExchange(&g_a.mirroring_latency_ms, (LONG)ms);
 }
 
-extern "C" int audio_init(int max_latency_ms) {
+extern "C" int audio_init(int mirroring_latency_ms) {
     memset(&g_a, 0, sizeof(g_a));
     InitializeCriticalSection(&g_a.dec_lock);
     InitializeCriticalSection(&g_a.ring_lock);
     g_a.locks_ready = 1;
     g_a.gain = 1.0f;
     g_a.running = 1;
-    audio_set_max_latency_ms(max_latency_ms);
+    g_a.prebuffering = 1;
+    audio_set_max_latency_ms(mirroring_latency_ms);
 
     g_a.av_frame = av_frame_alloc();
     g_a.av_pkt = av_packet_alloc();
@@ -305,8 +364,17 @@ extern "C" void audio_set_volume_db(float volume_db) {
     }
 }
 
+extern "C" int audio_is_playing_recent(void) {
+    ULONGLONG last = g_a.last_pkt_ms;
+    if (last == 0) return 0;
+    return (GetTickCount64() - last) < 750 ? 1 : 0;
+}
+
 extern "C" void audio_feed_packet(const uint8_t *data, int len, unsigned char ct) {
     if (!data || len <= 0 || !g_a.locks_ready) return;
+    g_a.last_pkt_ms = GetTickCount64();
+
+    int is_music = (ct != 8) ? 1 : 0;
 
     EnterCriticalSection(&g_a.dec_lock);
     if (ct != g_a.active_ct) {
@@ -317,7 +385,7 @@ extern "C" void audio_feed_packet(const uint8_t *data, int len, unsigned char ct
     }
 
     if (ct == 1) {
-        ring_push(data, (size_t)len);
+        ring_push(data, (size_t)len, is_music);
         LeaveCriticalSection(&g_a.dec_lock);
         return;
     }
@@ -378,7 +446,7 @@ extern "C" void audio_feed_packet(const uint8_t *data, int len, unsigned char ct
                                     pcm_buf[i] = (int16_t)(pcm_buf[i] * gain);
                                 }
                             }
-                            ring_push((const uint8_t *)pcm_buf, (size_t)converted * 4);
+                            ring_push((const uint8_t *)pcm_buf, (size_t)converted * 4, is_music);
                         }
                     }
                 }
